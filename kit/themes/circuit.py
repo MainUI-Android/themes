@@ -3,9 +3,13 @@ silkscreen outlines and labels; the focused item is an energised copper pour wit
 import math
 import struct
 import wave
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, SS, TILES, Pen, S, Style, canvas, finish, hexc, rgba
 
 BOARD = (12, 62, 40)          # solder mask
@@ -17,6 +21,7 @@ GOLD_L = (255, 216, 128)      # lit gold
 GLOW = (255, 150, 50)         # the warm light of an energised part
 CU_TOP = (198, 108, 48)       # copper pour, top to bottom
 CU_BOT = (148, 72, 30)
+CU_SHADE = (40, 18, 6)      # copper in shadow
 CHIP = (24, 26, 28)           # IC packages
 TIN = (196, 204, 208)         # tinned pads
 SILK = (238, 242, 232)
@@ -177,6 +182,100 @@ class SilkPen(Pen):
         if soft and not fill:
             self.sd.ellipse([*self.p(x0, y0), *self.p(x1, y1)], fill=255)
         super().el(x0, y0, x1, y1, w, fill)
+
+
+
+# ---- system pictures from the 3D models: a part's footprint ------------------------------------
+# The model drawn flat as the board would print it: its outline and edges in silkscreen over a
+# copper pour under the mask; buttons and the like as gold pads, screens and labels as bare copper.
+
+PIC_BOX = (106, 96)          # the largest a picture gets
+PIC_AREA = 90 * 90           # and the area it is fitted to, so long and tall parts weigh the same
+PARTS = [render3d.ROLE_ID[r] for r in ("button", "accent", "light", "metal", "label")]
+POURS = [render3d.ROLE_ID[r] for r in ("screen", "wood")]
+POUR_W = 4.0                 # a part at least twice this wide (px) is a copper fill, not a pad
+HOLES = [render3d.ROLE_ID["hole"]]
+DARK = [render3d.ROLE_ID["trim"]]
+LIDS = [render3d.ROLE_ID["shell2"]]
+
+
+def model_view(sid):
+    """The model's FLAT angle; one that sets none and lies flat (a home console) is seen turned
+    and from above, as the consoles that set one are."""
+    mod = models.module(sid)
+    if hasattr(mod, "FLAT"):
+        return tuple(mod.FLAT)
+    span = np.ptp(model_points(sid), axis=0)
+    return (20.0, 40.0) if span[2] > 1.2 * span[1] else (0.0, 0.0)
+
+
+def model_points(sid):
+    m = models.load(sid)
+    return np.array(m.verts, dtype=np.float64)[sorted({i for t in m.tris for i in t[:3]})]
+
+
+@lru_cache(maxsize=256)
+def model_size(sid):
+    """(w, h) of [sid]'s picture: inside PIC_BOX, its area PIC_AREA where that fits."""
+    view = model_view(sid)
+    _, right, up = render3d.camera(*view)
+    p = model_points(sid)
+    sw, sh = np.ptp(p @ right), np.ptp(p @ up)
+    k = min(PIC_BOX[0] / sw, PIC_BOX[1] / sh, math.sqrt(PIC_AREA / (sw * sh)))
+    return view, max(8, int(round(sw * k))), max(8, int(round(sh * k)))
+
+
+# (colour, opacity) of each part of a footprint, on the plain cell and on the focused one
+FOOT_N = {"body": (TRACE, 1.0), "side": ((19, 76, 48), 1.0), "lid": (TENT, 1.0), "dark": ((16, 66, 42), 1.0),
+          "hole": ((6, 34, 22), 1.0), "pad": (GOLD, 1.0), "pour": (CU_TOP, 1.0), "silk": (SILK, 1.0),
+          "groove": ((10, 50, 33), 1.0)}
+FOOT_F = {"body": (CU_SHADE, 0.3), "side": (CU_SHADE, 0.44), "lid": (CU_SHADE, 0.18), "dark": (CU_SHADE, 0.66),
+          "hole": (CU_SHADE, 0.84), "pad": (GOLD_L, 1.0), "pour": (TIN, 1.0), "silk": ((255, 255, 250), 1.0),
+          "groove": (CU_SHADE, 0.8)}
+
+
+def opening(m, r):
+    """[m] where a disc of radius [r] (buffer px) fits inside it."""
+    return render3d.grow(~render3d.grow(~m, r), r) & m
+
+
+def footprint(sid, pal, silk_w=3.0, inner_w=1.1, gap=0.25, clear_w=0.5, crowd_at=0.42):
+    """[sid]'s model as a footprint in palette [pal] (FOOT_N...), RGBA at its model_size().
+    Screens, wood and any part broad enough are copper fills, smaller parts gold pads."""
+    view, w, h = model_size(sid)
+    # a clear pixel all round, so the outline is found where the part reaches the buffer's edge
+    gb = render3d.gbuffer(sid, w + 2, h + 2, flat=True, view=view, pad=1)
+    ss = gb.ss
+    cov = gb.cov
+    sil, inner = render3d.edges(gb)
+    role = gb.role
+    outer = render3d.grow(sil, ss * silk_w / 2) & cov
+    # every part keeps clear of the outline and parts along each edge inside it, so keys
+    # next to each other are separate pads
+    free = ~render3d.grow(inner, ss * gap) & ~render3d.grow(outer, ss * clear_w)
+    pour = np.isin(role, POURS) & free
+    pad = np.isin(role, PARTS) & free
+    for k in np.unique(gb.mat[pad]):
+        m = pad & (gb.mat == k)
+        if opening(m, ss * POUR_W).sum() > 0.5 * m.sum():
+            pour |= m
+    pad &= ~pour
+    keep = ~render3d.grow(pad | pour, ss * clear_w)
+    inn = render3d.grow(inner, ss * inner_w / 2) & cov & ~outer & keep
+    # where edges crowd closer than silkscreen can print them (ribs, vents, grilles) they are
+    # left as grooves in the pour instead of merging into a block of ink
+    dens = Image.fromarray((inn * 255).astype(np.uint8)).filter(ImageFilter.BoxBlur(ss * 2))
+    crowd = inn & (np.asarray(dens) > 255 * crowd_at)
+    facing = np.abs(gb.normal @ gb.d) > 0.9
+    parts = [("lid", np.isin(role, LIDS)), ("dark", np.isin(role, DARK)), ("hole", np.isin(role, HOLES)),
+             ("pad", pad), ("pour", pour), ("silk", outer | (inn & ~crowd)), ("groove", crowd)]
+    col = np.where(facing[..., None], np.array(pal["body"][0]) / 255.0, np.array(pal["side"][0]) / 255.0)
+    alpha = np.where(facing, pal["body"][1], pal["side"][1])
+    for k, m in parts:
+        c, o = pal[k]
+        col = np.where(m[..., None], np.array(c) / 255.0, col)
+        alpha = np.where(m, o, alpha)
+    return render3d.down(gb, col, alpha * cov)
 
 
 class Theme(Style):
@@ -500,19 +599,36 @@ class Theme(Style):
             self._boxes[sid] = (x0 / SS - 80, y0 / SS - 80, x1 / SS - 80, y1 / SS - 80)
         return self._boxes[sid]
 
+    glow = 0.9   # (prototype) a warm glow around the focused picture
+
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            pic = render3d.place(footprint(sid, FOOT_F if selected else FOOT_N), 60, cy)
+        else:
+            pic = self.glyph_picture(sid, selected, cy)
+        if selected and self.glow:
+            a = pic.split()[3]
+            pic = over(paint(halo(a, ((4, self.glow), (1.5, self.glow * 0.5)), edge_fade(120, 130, 6), a), GLOW), pic)
+        return pic
+
+    def glyph_picture(self, sid, selected, cy):
+        """The line-art glyph, for systems without a model: its lines as silkscreen over the pour
+        they enclose, its soft parts as bare copper."""
         w, h = 120, 130
         bx0, by0, bx1, by1 = self.icon_box(sid)
         sc = min(1.2, 100 / (bx1 - bx0), 94 / (by1 - by0))
         cx = 60 - (bx0 + bx1) / 2 * sc
         cy = cy - (by0 + by1) / 2 * sc
         lines, soft = canvas(w, h), Image.new("L", (w * SS, h * SS), 0)
-        (GLYPHS.get(sid) or GLYPHS["fallback"])(SilkPen(ImageDraw.Draw(lines), ImageDraw.Draw(soft), cx, cy, sc, 2.8))
-        la = lines.split()[3].resize((w, h), Image.LANCZOS)
+        (GLYPHS.get(sid) or GLYPHS["fallback"])(SilkPen(ImageDraw.Draw(lines), ImageDraw.Draw(soft), cx, cy, sc, 1.9))
+        la = lines.split()[3]
+        fill = la.point(lambda v: 255 if v > 96 else 0)
+        ImageDraw.floodfill(fill, (0, 0), 128)
+        fill = fill.point(lambda v: 0 if v == 128 else 255).resize((w, h), Image.LANCZOS)
+        la = la.resize((w, h), Image.LANCZOS)
         sm = soft.resize((w, h), Image.LANCZOS)
-        if selected:
-            return over(clear(w, h), paint(sm, (40, 20, 8), 0.55), paint(la, (255, 255, 250)))
-        return over(clear(w, h), paint(sm, GOLD, 0.9), paint(la, SILK))
+        pal = FOOT_F if selected else FOOT_N
+        return over(clear(w, h), paint(fill, *pal["body"]), paint(sm, *pal["pour"]), paint(la, *pal["silk"]))
 
     def system_icon(self, sid, selected):
         # (no name badge: MainUI writes the name under each picture)

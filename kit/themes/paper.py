@@ -5,8 +5,11 @@ import struct
 import wave
 import zlib
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, SS, TILES, Pen, Style, canvas, finish, g_folder, hexc, rgba, tint
 
 PAPER = (244, 239, 230)
@@ -246,6 +249,106 @@ def invader(d, cx, cy, s, c):
             if ch == "X":  # PIL includes both ends, so neighbours overlap by a sub-pixel: no seams
                 d.rectangle([round(S(x0 + i * px)), round(S(y0 + j * px)),
                              round(S(x0 + (i + 1) * px)), round(S(y0 + (j + 1) * px))], fill=c)
+
+
+def model_box(sid, max_w=108, max_h=104, area=5600):
+    """The w x h [sid]'s model is drawn in: as big as fits, but no bigger in area than [area]
+    (the box's area times the square root of how much of it the model covers), so slabs,
+    towers, handhelds and open shapes (a sword, a gun) weigh alike."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    aspect = bw / bh
+    w = min(max_w, max_h * aspect)
+    k = min(1.0, math.sqrt(area / (w * w / aspect * math.sqrt(cov.sum() / (bw * bh)))))
+    return max(8, round(w * k)), max(8, round(w * k / aspect))
+
+
+def light_side(gb, key=(-0.5, 0.78, 0.55)):
+    """The key light from the upper left, or from the upper right where that leaves clearly
+    less of the model turned from it (faces that meet the eye counting most): a model seen
+    from its left keeps its main face and screen in the light rather than hatched all over.
+    (light, side): side -1 = from the left, 1 = from the right."""
+    seen = gb.cov * np.clip(gb.normal @ gb.d, 0, 1) ** 2
+    lights = [render3d.light_dirs(gb, key=(s * key[0], key[1], key[2]))[0] for s in (1, -1)]
+    dark = [(seen * (gb.normal @ k < 0.25)).sum() for k in lights]
+    return (lights[1], 1) if dark[1] < dark[0] - 0.1 * seen.sum() else (lights[0], -1)
+
+
+def mask_l(a):
+    return Image.fromarray((np.clip(a, 0, 1) * 255).round().astype(np.uint8))
+
+
+def pen_and_wash(sid, cy):
+    """[sid]'s model as a pen drawing over a blue wash (120x130 layer, centred at (60, cy)).
+
+    The outline is heavier on the shadow side; inner edges are thinner, and finer still where
+    they crowd (vents, keys) so they make a texture instead of a blot; faces turned from the
+    light (upper left, or upper right for a model seen from its left) are hatched, screens
+    and labels never. The wash is WASH glazed over itself on dark plastic (not on the lit tops of crowded
+    keys), shaded faces, slots and screens, with paper left white for a glint on the screen.
+    """
+    w, h = model_box(sid)
+    pad = 3  # room for the outline outside the model
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, pad=pad)
+    ss, cov, role = gb.ss, gb.cov, gb.role
+    diag = (np.arange(gb.W)[None, :] + np.arange(gb.H)[:, None]) / ss  # x + y, in px
+
+    def inset(m):
+        return np.asarray(mask_l(m).filter(ImageFilter.MinFilter(2 * ss + 1))) > 127
+
+    key, side = light_side(gb)
+    sil, inner = render3d.edges(gb)
+    outline = render3d.grow(sil, ss * 1.6)
+    drop = np.zeros_like(cov)  # the outline a little heavier on the side away from the light
+    if side < 0:
+        drop[ss:, ss:] = cov[:-ss, :-ss]
+    else:
+        drop[ss:, :-ss] = cov[:-ss, ss:]
+    outline |= render3d.grow(drop & ~cov, ss * 0.3) & ~cov
+    lines = render3d.grow(inner, ss * 0.65) & cov
+    fine = render3d.grow(inner, ss * 0.3) & cov
+    crowd = np.asarray(mask_l(lines).filter(ImageFilter.BoxBlur(ss * 3))) / 255.0
+    f = np.clip(0.4 / np.maximum(crowd, 1e-3), 0.0, 1.0)  # 1 where lines are sparse
+    ink = np.where(outline, 1.0, np.maximum(lines * f, fine * (1 - f) * 0.7))
+    screen = cov & (role == render3d.ROLE_ID["screen"])
+    shade = cov & (gb.normal @ key < 0.25)
+    hole = cov & (role == render3d.ROLE_ID["hole"])
+    label = cov & (role == render3d.ROLE_ID["label"])
+    # screens are glazed and keep their glint, and printed labels (the Pico's open book) keep
+    # their pictures: neither is hatched over
+    hatch = inset(shade & ~screen & ~label) & ~hole & ((diag / math.sqrt(2)) % 3.2 < 0.6)
+    ink = np.maximum(ink, 0.8 * hatch)
+
+    lum = render3d.colours(gb) @ np.array([0.299, 0.587, 0.114])
+    # where small parts crowd (keys), their lit tops keep the paper's light so the grid reads
+    busy = np.clip((crowd - 0.3) / 0.25, 0, 1) * (gb.normal @ key > 0.45)
+    glaze = 0.6 * (lum < 0.32) * (1 - 0.85 * busy) + 0.2 * shade + 1.2 * hole + 0.5 * screen
+    wash = np.array(WASH) / 255.0
+    col = wash ** (1 + glaze[..., None])
+    if screen.any():  # two strokes of paper left white across the screen's top left corner
+        ys, xs = np.nonzero(screen)
+        u = diag - (xs + ys).min() / ss
+        u0 = ((xs + ys).max() - (xs + ys).min()) / ss * 0.1
+        glint = ((u > u0) & (u < u0 + 3)) | ((u > u0 + 5.4) & (u < u0 + 7.2))
+        col[glint & inset(screen)] = np.array(CARD) / 255.0
+
+    W, H = 120 * SS, 130 * SS
+    x0, y0 = round((60 - gb.w / 2) * SS), round((cy - gb.h / 2) * SS)
+    rgb = np.broadcast_to(wash, (H, W, 3)).copy()
+    a = np.zeros((H, W))
+    rgb[y0:y0 + gb.H, x0:x0 + gb.W] = col
+    a[y0:y0 + gb.H, x0:x0 + gb.W] = cov
+    sd = seed_of("icon", sid)
+    fill = Image.fromarray(np.dstack([rgb * 255, a * 255]).round().astype(np.uint8), "RGBA")
+    fill = finish(wobble(fill, S(0.55), S(50), sd + 1))
+    a[y0:y0 + gb.H, x0:x0 + gb.W] = ink
+    pen = Image.new("RGBA", (W, H), rgba(INK, 0))
+    pen.putalpha(mask_l(a))
+    pen = finish(wobble(pen, S(0.55), S(40), sd))
+    out = Image.new("RGBA", pen.size, (0, 0, 0, 0))
+    out.alpha_composite(fill, (1, 1))  # coloured a little off the lines, by hand
+    return Image.alpha_composite(out, pen)
 
 
 class InkPen(Pen):
@@ -618,6 +721,8 @@ class Theme(Style):
         return out
 
     def icon_picture(self, sid, selected, cy):
+        if models.has(sid):
+            return pen_and_wash(sid, cy)
         draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         # as big as fits: up to 12% larger than the drawings are made, with room for the wobble
         x0, y0, x1, y1 = (v / SS for v in self._glyph_layers(draw, 60, cy, 1.0)[0].getchannel("A").getbbox())

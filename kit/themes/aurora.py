@@ -3,9 +3,13 @@ import math
 import random
 import struct
 import wave
+from functools import lru_cache
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+import models
+import render3d
 
 from theme_kit import APPS, BADGES, GLYPHS, SS, TILES, Pen, S, Style, canvas, finish, g_folder, g_star, hexc, line, rgba
 
@@ -18,7 +22,7 @@ CORAL = (255, 112, 140)
 UI_ACCENT = (124, 92, 240)
 SEL_LABEL = (198, 255, 241)
 SKY = (120, 200, 250)
-ICON_COLOURS = 40   # per system icon, chosen by _kquant
+ICON_COLOURS = 36   # per system icon, chosen by _kquant (36 keeps the theme under the kit's 1.6 MB budget)
 ALPHA_GAMMA = 0.6
 FROST = (22, 22, 54)
 # the kit's badges for these spell brand names; no badge centres the picture
@@ -260,6 +264,91 @@ def _curtain(w, h, seed, base, height, power, cols, x_fade=None, hem=0.55):
     wide = layer.filter(ImageFilter.GaussianBlur(14)).point(lambda v: int(v * 0.9))
     haze = layer.filter(ImageFilter.GaussianBlur(36)).point(lambda v: min(255, int(v * 1.5)))
     return ImageChops.add(ImageChops.add(soft, wide), haze)
+
+
+# ---- system pictures from the 3D models: glowing line drawings -------------------------------
+ROLE = render3d.ROLE_ID
+DETAIL = [ROLE[r] for r in ("button", "light", "hole")]   # small keys, LEDs and slots read as dots
+
+
+@lru_cache(maxsize=None)
+def _model_view(sid):
+    """A handheld (thin, a screen on its face) from the front; anything else from its 3D view."""
+    meta, m = models.meta(sid), models.load(sid)
+    used = np.array(m.verts)[sorted({i for t in m.tris for i in t[:3]})]
+    ext = used.max(0) - used.min(0)
+    if ext[2] <= 0.5 * min(ext[0], ext[1]):
+        gb = render3d.gbuffer(sid, 60, 60, flat=True, ss=1, view=(0.0, 0.0))
+        if (gb.role == ROLE["screen"]).sum() > 0.05 * gb.cov.sum():
+            return meta["flat"]
+    return meta["view"]
+
+
+@lru_cache(maxsize=None)
+def _model_size(sid, box=(108, 84), area=7000):
+    """The picture's size: fitted into [box], squarish ones held to about [area] px so all weigh alike."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1, view=_model_view(sid)).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / (w * h)))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def _model_edges(gb, crease=45.0, step=0.2, dl=0.14):
+    """render3d.edges, coarser: role changes, clear tone changes, real creases and steps. The
+    silhouette marks the pixels on both sides of the outline, so a line grown from it straddles
+    the edge like a pen stroke; [keys] marks the inner edges that have a key (button) on a side."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    lum = (gb.rgb_table @ np.array([0.299, 0.587, 0.114]))[np.maximum(gb.mat, 0)]
+    key = role == ROLE["button"]
+    sil, inner, keys = np.zeros_like(cov), np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        s = ca != cb
+        sil[a] |= s
+        sil[b] |= s
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((role[a] != role[b]) | (np.abs(lum[a] - lum[b]) > dl) | (dot < cc)
+                       | ((dot > 0.99999) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+        inner[b] |= e
+        k = e & (key[a] | key[b])
+        keys[a] |= k
+        keys[b] |= k
+    return sil, inner, keys
+
+
+def _blur_mask(m, r):
+    return np.asarray(Image.fromarray((m * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))) / 255.0
+
+
+@lru_cache(maxsize=None)
+def _model_masks(sid, cy, line_w=2.8, inner_w=1.5, busy=0.42, key_a=0.62):
+    """(lines, soft) L masks 120 x 130 of [sid]'s model as line art centred at (60, cy): the
+    outline ([line_w] px, straddling the edge like the glyphs' pen) and inner edges ([inner_w] px,
+    faded where they crowd) full, screens and small details soft. A keyboard (a dense field of
+    keys) shows its keys as rows of [key_a] blocks with dark gaps, like the glyphs' keyboards,
+    rather than a mesh of faded edges."""
+    w, h = _model_size(sid)
+    gb = render3d.gbuffer(sid, w + 6, h + 6, flat=True, view=_model_view(sid), pad=3)
+    ss, cov, grow = gb.ss, gb.cov, render3d.grow
+    sil, inner, key_e = _model_edges(gb)
+    outline = grow(sil, (ss * line_w - 2) / 2)
+    but = (gb.role == ROLE["button"]) & cov
+    field = grow(_blur_mask(but, ss * 3) > 0.4, ss * 1.5) & cov
+    inner &= ~(key_e & field)
+    keys = but & field & ~grow(key_e, ss * 0.3)
+    lines = (grow(inner, (ss * inner_w - 2) / 2) & cov).astype(np.float64)
+    crowd = _blur_mask(lines, ss * 1.6) * 255
+    lines *= np.clip((busy * 255 / np.maximum(crowd, 1)) ** 2, 0.5, 1.0)
+    full = np.maximum(np.maximum(lines, keys * key_a), outline * 1.0)
+    soft = np.isin(gb.role, [ROLE["screen"]] + DETAIL) & cov & ~field & (full < 0.5)
+
+    def layer(a):
+        return render3d.place(render3d.down(gb, np.ones(cov.shape + (3,)), a), 60, cy).getchannel("A")
+    return layer(full), layer(soft.astype(np.float64))
 
 
 class _ThinPen(Pen):
@@ -673,18 +762,25 @@ class Theme(Style):
     # ---- system and app icons ---------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
         w, h = 120, 130
-        im = canvas(w, h)
-        draw = GLYPHS.get(sid) or GLYPHS["fallback"]
-        draw(_ThinPen(ImageDraw.Draw(im), 60, cy, (255, 255, 255, 255), SS))
-        a = im.getchannel("A")
-        lines = a.point(lambda v: 255 if v > 150 else 0)
-        soft = a.point(lambda v: 255 if 0 < v <= 150 else 0)
-        ramp = Image.new("L", (1, h * SS))
-        for y in range(h * SS):
-            ramp.putpixel((0, y), int(255 * min(1, max(0, (y / SS - (cy - 44)) / 74))))
-        ramp = ramp.resize((w * SS, h * SS))
-        grad = _colorize(ramp, GLYPH_GRAD)
-        pic = finish(_over(_mask(grad, soft, 0.34), _mask(grad, lines)))
+        if sid != "search" and models.has(sid):
+            ramp = Image.new("L", (1, h))
+            for y in range(h):
+                ramp.putpixel((0, y), int(255 * min(1, max(0, (y - (cy - 44)) / 74))))
+            grad = _colorize(ramp.resize((w, h)), GLYPH_GRAD)
+            lines, soft = _model_masks(sid, cy)
+            pic = _over(_mask(grad, soft, 0.34), _mask(grad, lines))
+        else:
+            im = canvas(w, h)
+            draw = GLYPHS.get(sid) or GLYPHS["fallback"]
+            draw(_ThinPen(ImageDraw.Draw(im), 60, cy, (255, 255, 255, 255), SS))
+            a = im.getchannel("A")
+            lines = a.point(lambda v: 255 if v > 150 else 0)
+            soft = a.point(lambda v: 255 if 0 < v <= 150 else 0)
+            ramp = Image.new("L", (1, h * SS))
+            for y in range(h * SS):
+                ramp.putpixel((0, y), int(255 * min(1, max(0, (y / SS - (cy - 44)) / 74))))
+            grad = _colorize(ramp.resize((w * SS, h * SS)), GLYPH_GRAD)
+            pic = finish(_over(_mask(grad, soft, 0.34), _mask(grad, lines)))
         # single-hue glows: the palette quantizer turns multi-hue soft alpha into blotches
         if selected:
             glow = _over(_tinted(_blur(pic, 6), VIOLET, 1.4), _tinted(_blur(pic, 2.5), SKY, 1.3))

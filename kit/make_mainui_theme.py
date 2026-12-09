@@ -699,7 +699,10 @@ def main():
     (out / "readme.txt").write_text(
         "MainUI theme - from https://github.com/MainUI-Android/themes (kit/make_mainui_theme.py).\n"
         "Licensed under Creative Commons Attribution-NonCommercial 4.0 (CC BY-NC 4.0).\n"
-        "Includes an icon for every system MainUI knows. Works as an OnionOS theme too.\n")
+        "Includes an icon for every system MainUI knows. Works as an OnionOS theme too.\n"
+        "The Android icon shows the Android robot, which is reproduced or modified from work created\n"
+        "and shared by Google and used according to terms described in the Creative Commons 3.0\n"
+        "Attribution License.\n")
     print(f"wrote {out} ({len(ids)} system icons{', generic picture for: ' + ', '.join(missing) if missing else ''})")
 
 

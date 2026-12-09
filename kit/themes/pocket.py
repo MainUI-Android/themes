@@ -5,9 +5,12 @@ import math
 import struct
 import wave
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from theme_kit import APPS, FONTS, GLYPHS, SS, Pen, Style, hexa, hexc, rgba
+import models
+import render3d
 
 D0 = (0x0F, 0x38, 0x0F)   # ink
 D1 = (0x30, 0x62, 0x30)   # shade
@@ -397,6 +400,206 @@ def compose_cells(line, soft, ink=D0, body=L1, dark=D1):
     return out
 
 
+# ---- system pictures from the 3D models: sprites in the four shades ------------------------
+
+ROLE = render3d.ROLE_ID
+CASE = [ROLE[r] for r in ("shell", "shell2", "trim", "label", "wood", "metal")]
+LEVEL = "#=+."  # D0, D1, L1, L0
+# Selected sprites, by the shade of their case: the outline turns paper and the case swaps between
+# dark and light (a paper one to the dark shade, not the cell's ink). Parts that differ never both
+# land on the two light shades, which are close.
+FOCUS = {3: {D0: L0, D1: D0, L1: L1, L0: D1}, 2: {D0: L0, D1: D0, L1: D1, L0: L1}, 1: {D1: L1, L1: D1, L0: D0}}
+GLINT = (((1, 1), (2, 1), (1, 2)), ((1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (1, 3)))  # on a screen, a big one
+
+
+def shade_table(gb):
+    """(a shade 0..3 (D0..L0) per material, the case's shade): the case paper, the light shade or
+    the dark one as it is light, grey or dark; other parts by how much darker or lighter they are
+    than it, screens the LCD's light shade, holes ink."""
+    y = gb.rgb_table @ np.array([0.299, 0.587, 0.114])
+    count = np.bincount(gb.mat[gb.cov], minlength=len(y))
+    case = [i for i in range(len(y)) if gb.role_table[i] in CASE and count[i]]
+    ref = y[max(case or range(len(y)), key=lambda i: count[i])]
+    body = 3 if ref >= 0.45 else (2 if ref >= 0.25 else 1)
+    out = []
+    for i, r in enumerate(gb.role_table):
+        d = y[i] - ref
+        step = 0 if abs(d) < 0.12 else (1 if d > 0 else (-1 if d > -0.25 else -2))
+        v = min(3, max(1 if r in CASE else 0, body + step))
+        out.append({ROLE["hole"]: 0, ROLE["screen"]: 2, ROLE["light"]: 3}.get(r, v))
+    return np.array(out), body
+
+
+@functools.lru_cache(None)
+def model_fit(sid, wmax=52, hmax=46, area=2300):
+    """(w, h, view) of [sid]'s sprite in cells: as big as fits in wmax x hmax but no bigger in area
+    than [area]; a flat view that leaves only a strip looks down on the top instead. Keyboards
+    are seen square on, so their rows of keys stay level."""
+    yaw, pitch = models.meta(sid)["flat"]
+    gb = render3d.gbuffer(sid, 80, 80, flat=True, ss=1)
+    if ((gb.role == ROLE["button"]) & gb.cov).sum() > 0.12 * gb.cov.sum():
+        yaw = 0.0
+    seen = []
+    for v in ((yaw, pitch), (yaw, 42.0), (yaw, 62.0)):
+        ys, xs = np.nonzero(render3d.gbuffer(sid, 80, 80, flat=True, ss=1, view=v).cov)
+        seen.append(((np.ptp(xs) + 1) / (np.ptp(ys) + 1), v))
+        if seen[-1][0] < 2.4:
+            break
+    aspect, view = min(seen) if min(seen)[0] < seen[0][0] * 0.75 else seen[0]
+    w, h = math.sqrt(area * aspect), math.sqrt(area / aspect)
+    k = min(1.0, wmax / w, hmax / h)
+    return max(6, round(w * k)), max(6, round(h * k)), view
+
+
+def regions(mask):
+    """The 4-connected regions of a boolean array, as (xs, ys) lists."""
+    seen = np.zeros_like(mask)
+    out = []
+    for y0, x0 in zip(*np.nonzero(mask)):
+        if seen[y0, x0]:
+            continue
+        seen[y0, x0] = True
+        todo, xs, ys = [(x0, y0)], [], []
+        while todo:
+            x, y = todo.pop()
+            xs.append(x)
+            ys.append(y)
+            for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if 0 <= nx < mask.shape[1] and 0 <= ny < mask.shape[0] and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    todo.append((nx, ny))
+        out.append((xs, ys))
+    return out
+
+
+def _erode(mask, r):
+    return ~render3d.grow(~mask, r)
+
+
+def _box_mean(m, k):
+    """The mean of [m] (h, w floats) over a k x k window (edges padded with zeros)."""
+    p = np.pad(m, k // 2)
+    c = p.cumsum(0).cumsum(1)
+    c = np.pad(c, ((1, 0), (1, 0)))
+    h, w = m.shape
+    return (c[k:k + h, k:k + w] - c[:h, k:k + w] - c[k:k + h, :w] + c[:h, :w]) / (k * k)
+
+
+@functools.lru_cache(None)
+def model_sprite(sid, n=6):
+    """([sid]'s model as a Grid, its focus mapping, its outline cells): each cell the shade most of
+    its n x n samples take (by brightness, a step darker on faces turned from the light), ink where
+    faces of one shade meet and along grooves too thin for a cell of their own (a lid's seam), a
+    paper shine on screens, an ink outline."""
+    w, h, view = model_fit(sid)
+    gb = render3d.gbuffer(sid, w, h, flat=True, ss=n, view=view)
+    cov = gb.cov
+    table, body = shade_table(gb)
+    lvl = table[np.maximum(gb.mat, 0)]
+    lk, _ = render3d.light_dirs(gb)
+    lvl = np.where((gb.normal @ lk < 0.3) & (lvl > 1), lvl - 1, lvl)
+
+    def cells(m):
+        return m.reshape(h, n, w, n).transpose(0, 2, 1, 3).reshape(h, w, n * n)
+
+    nrm, role, plane = gb.normal, gb.role, gb.plane
+    cc = math.cos(math.radians(38.0))
+    keys = role == ROLE["button"]
+    # A keyboard seen square on (keys packed close over a few cells, in level rows) is one block: no
+    # ink between its keys and the case showing between them, only around the block.
+    dense = np.repeat(np.repeat(_box_mean(cells(keys).mean(-1), 5) >= 0.4, n, 0), n, 1)
+    board = (_erode(render3d.grow(keys, n * 0.75), n * 0.75) & dense & (view[0] == 0)
+             & ((keys & cov).sum() > 0.12 * cov.sum()))
+    inner = np.zeros_like(cov)
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        dot = (nrm[a] * nrm[b]).sum(-1)
+        alike = (lvl[a] == lvl[b]) | ((lvl[a] >= 2) & (lvl[b] >= 2))  # the light shades are close
+        inner[a] |= cov[a] & cov[b] & alike & ~(keys[a] & keys[b]) & ~(board[a] & board[b]) & (
+            (role[a] != role[b]) | (dot < cc) | ((dot > 0.9986) & (np.abs(plane[a] - plane[b]) > 0.06)))
+    # Seams: lines two shades or more below what is around them, under a cell wide and alone (not
+    # the gaps around buttons nor a grille's slots, which read better as the cells' dots), which
+    # the cells' vote would lose.
+    around = np.asarray(Image.fromarray((np.where(cov, lvl, 0) * 60).astype(np.uint8)).filter(
+        ImageFilter.MaxFilter(2 * (n // 2) + 1))) // 60
+    dark = cov & (lvl + 2 <= around) & ~board & ~render3d.grow(keys, n)
+    seam = dark & ~render3d.grow(_erode(dark, n / 2), n / 2)
+    slots = _erode(render3d.grow(seam, n / 2), n * 0.85)  # seams close together close up into these
+    inner |= seam & ~render3d.grow(slots, n * 1.4)
+
+    ccov, clvl = cells(cov), cells(lvl)
+    on = ccov.mean(-1) >= 0.45
+    weight = (1.6, 1.3, 1.1, 1.0)  # darker first, so thin dark details survive
+    shade = np.stack([((clvl == v) & ccov).sum(-1) * weight[v] for v in range(4)], -1).argmax(-1)
+    # On a keyboard only the key tops vote: the case between them (a dark well under light keys) and
+    # their fronts (the stripes below show those) would come out as scattered dots.
+    ck = cells(keys)
+    tops = cells(keys & (gb.normal @ lk >= 0.3))
+    tops = np.where(tops.any(-1, keepdims=True), tops, ck)
+    on_board = (cells(board).mean(-1) >= 0.5) & (ck.mean(-1) >= 0.25)
+    votes = np.stack([((clvl == v) & tops).sum(-1) for v in range(4)], -1)
+    own = votes.argmax(-1)
+    # and a block of keys votes as one: cells voting on their own break a block into patches of two
+    # shades (a few modifier keys), which read as smudges, not keys. Only a row of the block three
+    # quarters of which agree on another shade keeps it (a row of function keys), or a run of keys
+    # a third of the block wide that does (a few function keys at one end of their row).
+    def agreed(v):
+        top = np.bincount(v, minlength=4).argmax()
+        return top if (v == top).mean() >= 0.75 else None
+
+    for xs, ys in regions(on_board):
+        xs, ys = np.array(xs), np.array(ys)
+        shade[ys, xs] = votes[ys, xs].sum(0).argmax()
+        for y in np.unique(ys):
+            row = np.sort(xs[ys == y])
+            if agreed(own[y, row]) is not None:
+                shade[y, row] = agreed(own[y, row])
+                continue
+            for run in np.split(row, np.nonzero(np.diff(row) > 1)[0] + 1):
+                if len(run) >= np.ptp(xs) / 3 and agreed(own[y, run]) is not None:
+                    shade[y, run] = agreed(own[y, run])
+    # Keyboards: keys are too small for a line between each, so their rows show as stripes, the
+    # rows of cells where few lit key tops fall (along a few cells) a shade or two down.
+    along = np.ones(7) / 7
+    kf, lit = (np.apply_along_axis(np.convolve, 1, cells(m).mean(-1), along, "same")
+               for m in (keys, keys & (gb.normal @ lk >= 0.3)))
+    gap = (cells(keys).mean(-1) >= 0.5) & (lit < 0.6 * kf) & ~on_board
+    # On a keyboard the stripes run its whole width: one per row of keys, where their fronts (turned
+    # from the light) peak, so they come out as straight lines, not dots.
+    if on_board.any():
+        k_row = np.where(on_board, ck.sum(-1), 0).sum(1)
+        f = np.where(on_board, (cells(keys & (gb.normal @ lk < 0.3))).sum(-1), 0).sum(1) / np.maximum(k_row, 1)
+        fp = np.pad(f, 1)
+        peak = (f > 0.12) & (f >= fp[:-2]) & (f > fp[2:])
+        gap |= on_board & peak[:, None]
+        if not peak.any():  # a flat membrane: its thin lighter grid between the keys instead
+            low = np.asarray(Image.fromarray((np.where(cov, lvl, 3) * 60).astype(np.uint8)).filter(
+                ImageFilter.MinFilter(2 * (n // 2) + 1))) // 60
+            grid = render3d.grow(board, n / 2) & cov & (lvl >= low + 1)
+            grid &= ~render3d.grow(_erode(grid, n / 2), n / 2)
+            gl = cells(np.where(grid, lvl, 0)).max(-1)
+            shade = np.where(ccov.any(-1) & (cells(grid).sum(-1) >= n / 2), gl, shade)
+    shade = np.where(gap, np.array([0, 0, 0, 1])[shade], shade)
+    line = cells(inner).sum(-1) >= n / 2
+    g = Grid(w + 2, h + 2)  # the outline two cells wide: one in, one out, like the menu sprites' 4 px
+    for y in range(h):
+        for x in range(w):
+            if on[y, x]:
+                g.c[y + 1][x + 1] = "#" if line[y, x] else LEVEL[shade[y, x]]
+    glass = on & ~line & (cells(gb.role == ROLE["screen"]).mean(-1) > 0.5)
+    for xs, ys in regions(glass):
+        x0, y0 = min(xs) + 1, min(ys) + 1
+        if max(xs) - x0 >= 8 and max(ys) - y0 >= 6:
+            for dx, dy in GLINT[int(max(ys) - y0 >= 12)]:
+                if glass[y0 + dy - 1, x0 + dx - 1]:
+                    g.c[y0 + dy][x0 + dx] = SHINE
+    edge = [(x, y) for y in range(g.h) for x in range(g.w) if any(
+        g.on(x + dx, y + dy) != g.on(x, y) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))]
+    for x, y in edge:
+        g.c[y][x] = "#"
+    return g, FOCUS[body], tuple(edge)
+
+
 class Theme(Style):
     name = "Pocket"
     author = "MainUI"
@@ -654,10 +857,26 @@ class Theme(Style):
         return compose_cells(line, soft)
 
     def system_icon(self, sid, selected):
-        im = self.icon_cells(sid)
-        if selected:
-            im = invert(im)
-        return scale(im, 2)
+        """The model's sprite (the line drawing's without one), with a shadow cell like the windows'."""
+        p = Px(120, 130)
+        if sid != "search" and models.has(sid):
+            g, focus, edge = model_sprite(sid)
+            im = g.image(focus if selected else None)
+            if selected:
+                px = im.load()
+                for ex, ey in edge:
+                    px[ex, ey] = rgba(L0)
+            x, y = (p.cw - 1 - g.w) // 2, 33 - g.h // 2
+        else:
+            im = self.icon_cells(sid)
+            if selected:
+                im = invert(im)
+            x = y = 0
+        drop = Image.new("RGBA", im.size, rgba(D1))
+        drop.putalpha(im.getchannel("A"))
+        p.paste(drop.crop((0, 0, p.cw - x - 1, p.ch - y - 1)), x + 1, y + 1)
+        p.paste(im, x, y)
+        return p.out()
 
     def app_icon(self, key):
         p = Px(96, 96, 3)

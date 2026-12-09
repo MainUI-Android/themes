@@ -1,8 +1,13 @@
 """Cartridge: an 80s home console in ivory plastic, deep red and gold trim."""
+import colorsys
 import math
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import (APPS, GLYPHS, SS, Pen, S, Style, canvas, finish, hexa, hexc, rgba, vgradient)
 
 IVORY = (239, 230, 210)
@@ -291,6 +296,104 @@ def m_star(p):
         a = math.radians(-90 + i * 36)
         pts.append((r * math.cos(a), 1.5 + r * math.sin(a)))
     p.poly(pts, w=2.6)
+
+
+# ---- system pictures: the 3D models moulded in the trim colours ------------------------------
+# The same duotone as the line art: ink outline and inner lines over a gold body with red
+# screens. The body is moulded plastic: the hardware's own plastic, light to dark, runs down a
+# ramp of golds, and faces turned up catch more light than the front, the sides less.
+
+ROLE = render3d.ROLE_ID
+PIC_BOX, PIC_AREA = (108, 96), 7800   # squarish pictures held to about PIC_AREA px
+PLASTIC_N = ((236, 206, 132), (214, 175, 94), (172, 130, 56))   # light, mid, dark: on the ivory label
+PLASTIC_F = ((208, 168, 82), (186, 144, 60), (148, 108, 40))    # on the red label
+PLASTIC_Y = (0.85, 0.45, 0.15)                                  # the brightness each stands for
+SCREEN_N = (178, 66, 64)                                        # RED as the line art lays it on ivory
+FACES = (1.06, 0.92, 0.8)                                       # up, front, side
+OUTLINE_W, INNER_W = 3.2, 1.4
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box=PIC_BOX, area=PIC_AREA):
+    """The picture's size: fitted into [box], held to about [area] px of picture (between its
+    bounding box and what it covers, so slanted and gappy ones are not left small)."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def model_edges(gb, crease=40.0, step=0.25, dl=0.12):
+    """The silhouette and the inner edges worth a line: role and clear tone changes, real creases
+    and steps between parallel faces."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    lum = (gb.rgb_table @ np.array([0.299, 0.587, 0.114]))[np.maximum(gb.mat, 0)]
+    sil, inner = np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        sil[a] |= ca & ~cb
+        sil[b] |= cb & ~ca
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((role[a] != role[b]) | (np.abs(lum[a] - lum[b]) > dl) | (dot < cc)
+                       | ((dot > 0.99999) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+    return sil, inner
+
+
+def plastic(role, rgb, focused):
+    """A part of the hardware in the theme's colours: screens red, holes ink, coloured buttons
+    and stickers red (or gold if yellow), everything else gold, lighter or darker as it is."""
+    r, g, b = (v / 255 for v in rgb)
+    hue, sat, val = colorsys.rgb_to_hsv(r, g, b)
+    if role == "screen":
+        return RED_D if focused else SCREEN_N
+    if role == "hole":
+        return (70, 10, 14) if focused else INK_D
+    if role == "light":
+        return GOLD_HI if focused else RED_HI
+    if role in ("accent", "button", "label") and sat > 0.35 and val > 0.3:
+        if 0.05 < hue < 0.2:
+            return GOLD_HI if focused else GOLD
+        return RED_D if focused else RED
+    ramp = PLASTIC_F if focused else PLASTIC_N
+    y = min(PLASTIC_Y[0], max(PLASTIC_Y[2], 0.299 * r + 0.587 * g + 0.114 * b))
+    i = 0 if y >= PLASTIC_Y[1] else 1
+    t = (PLASTIC_Y[i] - y) / (PLASTIC_Y[i] - PLASTIC_Y[i + 1])
+    return tuple(round(a + (b - a) * t) for a, b in zip(ramp[i], ramp[i + 1]))
+
+
+def _f(c):
+    return np.array(c[:3], dtype=np.float64) / 255.0
+
+
+def model_picture(sid, focused, cy):
+    """[sid]'s model as a 120 x 130 layer centred at (60, cy): the flat view, moulded in gold
+    with an ink outline and inner lines (cream on the red label); where inner lines crowd
+    (keyboards, vents) they fade into a tone."""
+    w, h = model_size(sid)
+    pad = 3
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, flat=True, pad=pad)
+    ss, cov = gb.ss, gb.cov
+    roles = [render3d.ROLES[r] for r in gb.role_table]
+    tab = np.array([_f(plastic(roles[i], tuple(int(round(v * 255)) for v in c), focused))
+                    for i, c in enumerate(gb.rgb_table)])
+    n = gb.normal
+    face = np.where(n @ gb.up > 0.45, FACES[0], np.where(np.abs(n @ gb.right) > 0.5, FACES[2], FACES[1]))
+    col = np.clip(tab[np.maximum(gb.mat, 0)] * face[..., None], 0, 1)
+    sil, inner = model_edges(gb)
+    outer = render3d.grow(sil, ss * OUTLINE_W / 2) & cov
+    inn = (render3d.grow(inner, ss * INNER_W / 2) & cov & ~outer).astype(np.float64)
+    dens = np.asarray(Image.fromarray((inn * 255).astype(np.uint8)).filter(ImageFilter.BoxBlur(ss * 3.5)),
+                      dtype=np.float64) / 255
+    one = INNER_W / 7.25          # what one line alone covers of the box
+    inn *= 1 - (0.75 if focused else 0.6) * np.clip((dens - 1.4 * one) / (1.2 * one), 0, 1)
+    ink = _f(CREAM if focused else INK)
+    col = col * (1 - inn[..., None]) + ink * inn[..., None]
+    col = np.where(outer[..., None], ink, col)
+    return render3d.place(render3d.down(gb, col, cov.astype(np.float64)), 60, cy)
 
 
 class Theme(Style):
@@ -711,6 +814,9 @@ class Theme(Style):
 
     # ---- system and app icons -----------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            return model_picture(sid, selected, cy)
+        # the line art, for search and any system without a model
         draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         if sid == "vmu":  # (the kit's side lines stop short of the bottom arc: close the gaps)
             draw = lambda p: (GLYPHS["vmu"](p), p.ln((-26, 6), (-26, 14)), p.ln((26, 6), (26, 14)))

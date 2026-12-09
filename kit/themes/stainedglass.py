@@ -1,14 +1,18 @@
 """Stained Glass: a cathedral window at dusk. Dim jewel panes in thick lead behind pointed
 gothic arches; every menu picture sits in its own jewel roundel, and the focused window
 lights up gold as if the sun had just reached it. Text sits on dark stone plates."""
+import colorsys
 import hashlib
 import math
 import struct
 import wave
+from functools import lru_cache
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, BADGES, GLYPHS, SS, TILES, Pen, S, Style, canvas, finish, g_folder, hexc, rgba
 
 LEAD = (16, 13, 18)
@@ -279,6 +283,179 @@ def glass_fill(w, h, color, light=(0.4, 0.3), seed=1, k=1.0, glow=0.55, mottle=F
 
 def jewel_of(sid):
     return JEWELS[int(hashlib.md5(sid.encode()).hexdigest()[:6], 16) % len(JEWELS)]
+
+
+# ---- system pictures from the 3D models: each face a pane of glass, every edge lead --------------
+ROLE = render3d.ROLE_ID
+SCREEN_GLASS = (150, 192, 186)    # pale, nearly clear glass: displays and picture tubes
+METAL_GLASS = (176, 166, 154)
+JEWEL_HUES = [(colorsys.rgb_to_hsv(*(v / 255 for v in c))[0], c) for c in JEWELS]
+PIC_BOX, PIC_AREA = (110, 88), 6800   # under a badge; squarish pictures held to about PIC_AREA px
+RIDGE = 0.6   # opacity of the LEAD_HI rim round each picture's lead (0: none)
+
+
+def jewel_by_hue(rgb):
+    """The palette's jewel nearest in hue to [rgb] (yellows go to amber)."""
+    h = colorsys.rgb_to_hsv(*(v / 255 for v in rgb))[0]
+    return min(JEWEL_HUES, key=lambda hc: min(abs(h - hc[0]), 1 - abs(h - hc[0])))[1]
+
+
+# neutral plastics never take amber: it is the focused window's own glass, and an amber body
+# there reads as a lead outline over the window rather than a jewel pane in it
+BODY_JEWELS = [RUBY, SAPPHIRE, EMERALD, AMETHYST, TEAL, ROSE]
+# siblings that share a model (and would share a jewel) get different glass
+JEWEL_FIX = {"c16": SAPPHIRE, "videopac": RUBY}
+
+
+def body_jewel(sid):
+    """The jewel for [sid]'s neutral plastics: its own jewel_of, but never amber."""
+    if sid in JEWEL_FIX:
+        return JEWEL_FIX[sid]
+    j = jewel_of(sid)
+    if j == AMBER:
+        j = BODY_JEWELS[int(hashlib.md5(sid.encode()).hexdigest()[10:16], 16) % len(BODY_JEWELS)]
+    return j
+
+
+def glass_colors(sid):
+    """A render3d colour function: every material as a glass from the palette. Neutral plastics
+    take the system's own jewel (deeper when dark, paler when light, spread wide enough that a
+    dark case with light keys and a light case with dark keys read apart), clear colours the
+    nearest jewel, displays a pale clear glass, lamps gold."""
+    body = body_jewel(sid)
+
+    def f(role, rgb):
+        if role == "screen":
+            return SCREEN_GLASS
+        if role == "light":
+            return GOLD_HI
+        if role == "metal":
+            return METAL_GLASS
+        if role == "wood":
+            return shade(AMBER, 0.78)
+        mx, mn = max(rgb), min(rgb)
+        y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255
+        if mx - mn > 50 and (mx - mn) / max(mx, 1) > 0.3:
+            c = jewel_by_hue(rgb)
+        else:
+            c = body
+        if y < 0.3:
+            return shade(c, 0.7)
+        if y < 0.5:
+            return shade(c, 0.84)
+        if y < 0.72:
+            return c
+        return mix(c, (255, 236, 196), 0.45)
+    return f
+
+
+def glass_edges(gb, glass, crease=40.0, step=0.2, dg=12):
+    """The silhouette and the lead lines between panes (boolean masks at buffer scale): where the
+    glass after mapping changes (sum of |rgb| over [dg]), real creases over [crease] degrees and
+    steps over [step] cm between parallel faces. Materials that map to the same glass (wood and
+    its grain, a shell and its ribs, keys and their modifiers) get no lead between them."""
+    cov, n, plane = gb.cov, gb.normal, gb.plane
+    sil, inner = np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        sil[a] |= ca & ~cb
+        sil[b] |= cb & ~ca
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((np.abs(glass[a] - glass[b]).sum(-1) > dg) | (dot < cc)
+                       | ((dot > 0.9986) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+    return sil, inner
+
+
+def _gauss(mask, r):
+    """Boolean mask blurred by [r] px: a 0..1 density."""
+    im = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))
+    return np.asarray(im, dtype=np.float64) / 255
+
+
+def hole_glass(gb, base, holes):
+    """Deep glass for holes (keyboard floors, slots, vents): the picture's main pane, darkened."""
+    m = gb.cov & ~holes & ~np.isin(gb.role, [ROLE["screen"], ROLE["light"], ROLE["metal"]])
+    if not m.any():
+        m = gb.cov & ~holes
+    mats = gb.mat[m]
+    top = np.bincount(mats).argmax()
+    c = base[m][np.argmax(mats == top)]
+    return np.array(shade(c, 0.45), np.float64)
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box, area):
+    """The picture's size: fitted into [box], held to about [area] px of picture."""
+    cov = render3d.gbuffer(sid, 100, 100, ss=1).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def model_glass(sid, cy, selected, box=PIC_BOX, area=PIC_AREA, lead=2.4, inner_w=1.3, thin_lead=1.4,
+                busy=0.45, thin_lift=1.3, ridge=RIDGE):
+    """[sid]'s model as a small leaded window (120 x 130 layer centred at (60, cy)): each face a
+    flat pane of the palette's glass, brighter where it turns to the light and where the light
+    comes through (upper left), mottled; lead [inner_w] px between panes (thinned to a fine line
+    where it crowds past [busy]) and [lead] px round it ([thin_lead] round thin parts, which get
+    no inner lead, so some glass stays in them); holes are panes of deep glass."""
+    w, h = model_size(sid, box, area)
+    pad = int(math.ceil(lead)) + 1
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, pad=pad)
+    ss, cov = gb.ss, gb.cov
+    base = render3d.colours(gb, glass_colors(sid)) * 255
+    holes = (gb.role == ROLE["hole"]) & cov
+    if holes.any():
+        base = np.where(holes[..., None], hole_glass(gb, base, holes), base)
+    # thin parts (stands, grips, hilts): narrower than about 5 px, they would be all lead
+    core = ~render3d.grow(~cov, ss * 2.5)
+    thin = cov & ~render3d.grow(core, ss * 2.5 + 1)
+    # each pane one tone, by how it faces the light
+    lk, _ = render3d.light_dirs(gb, key=(-0.45, 0.75, 0.6))
+    k = np.clip(gb.normal @ lk, 0, 1)
+    tone = np.where(k > 0.75, 1.12, np.where(k > 0.45, 0.96, 0.8))
+    # light through the window: brighter towards the upper left, uneven antique glass
+    H, W = cov.shape
+    x, y = _grid(W, H)
+    d = np.clip(np.hypot(x - W * 0.3, y - H * 0.22) / (0.9 * math.hypot(W, H)), 0, 1)
+    glow = 0.5 if selected else 0.4
+    lum = ((1 + glow) - (glow + 0.3) * d) * _soft_noise(W, H, 7 * ss, int(hashlib.md5(sid.encode()).hexdigest()[6:10], 16) % 997, 0.92, 1.07)
+    lum = lum * tone * (1.1 if selected else 1.0) * np.where(thin, thin_lift, 1.0)
+    rgb = base * lum[..., None]
+    hot = np.clip(lum - 1.12, 0, 0.3)[..., None] * 0.6
+    rgb = rgb + (255 - rgb) * hot
+    # lead: inner edges between different panes and a thick outline outside the glass
+    sil, inner = glass_edges(gb, base)
+    # buttons and keys are small panes: thinner lead there, or a keyboard is all lead
+    fine = render3d.grow(np.isin(gb.role, [ROLE["button"], ROLE["hole"]]), ss * 0.5)
+    lead_in = (render3d.grow(inner & ~fine, ss * inner_w / 2) | render3d.grow(inner & fine, ss * 0.38)) & cov
+    # where lead crowds (keyboards, vents, boards), only a fine line of it
+    lead_in &= (_gauss(lead_in, ss * 1.6) < busy) | render3d.grow(inner, ss * 0.3)
+    # thin parts keep their glass: no lead inside them and a lighter outline round them
+    lead_in &= ~thin
+    near_thin = render3d.grow(thin, ss * lead)
+    outer = render3d.grow(cov, ss * thin_lead) | (render3d.grow(cov, ss * lead) & ~near_thin)
+    lead_m = (lead_in | (outer & ~cov) | (render3d.grow(sil, ss * 0.5) & ~thin)) & outer
+    rgb = np.where(lead_m[..., None], np.array(LEAD, np.float64), rgb)
+    alpha = outer.astype(np.float64)
+    if ridge:   # the came's lighter rim just outside the lead, so outlines read on dark stone
+        rim = render3d.grow(outer, ss * 0.7) & ~outer
+        rgb = np.where(rim[..., None], np.array(LEAD_HI, np.float64), rgb)
+        alpha = np.where(rim, ridge, alpha)
+    if selected:   # a gilded line just inside the lead
+        ring = render3d.grow(sil, ss * 1.2) & cov & ~lead_m
+        rgb = np.where(ring[..., None], np.array(GOLD_HI, np.float64), rgb)
+    pic = render3d.down(gb, np.clip(rgb, 0, 255) / 255, alpha)
+    out = render3d.place(pic, 60, cy)
+    if selected:
+        a = out.getchannel("A")
+        halo = _mask(_blur(_mask(_solid(120, 130, (255, 200, 110)), a), 4), _edge_fade(120, 130), 1.0)
+        out = _over(_empty(120, 130), halo, out)
+    return out
 
 
 class Theme(Style):
@@ -739,6 +916,12 @@ class Theme(Style):
 
     # ---- system and app icons ---------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            return model_glass(sid, cy, selected)
+        return self.glyph_picture(sid, selected, cy)
+
+    def glyph_picture(self, sid, selected, cy):
+        """The line-art glyph as glass in lead (systems without a model, and search)."""
         w, h = 120, 130
         im = canvas(w, h)
         pen = Pen(ImageDraw.Draw(im), 60, cy, (255, 255, 255, 255), SS, w=3.0)

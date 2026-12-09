@@ -4,8 +4,13 @@ import math
 import random
 import struct
 import wave
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+import models
+import render3d
 
 from theme_kit import (APPS, BADGES, GLYPHS, SS, TILES, Pen, S, Style, canvas, circle, finish, g_folder, line, poly, rgba,
                        rrect)
@@ -281,6 +286,103 @@ def bud_img(length, rot):
 
 
 # ---- the theme ------------------------------------------------------------------------------
+
+# ---- system pictures from the 3D models: plum ink and rose duotone, like the glyphs ---------------
+ROLE = render3d.ROLE_ID
+
+
+@lru_cache(maxsize=None)
+def model_view(sid):
+    """A handheld (thin, a screen on its face) from the front; anything else from its 3D view."""
+    meta, m = models.meta(sid), models.load(sid)
+    used = np.array(m.verts)[sorted({i for t in m.tris for i in t[:3]})]
+    ext = used.max(0) - used.min(0)
+    if ext[2] <= 0.5 * min(ext[0], ext[1]):
+        gb = render3d.gbuffer(sid, 60, 60, flat=True, ss=1, view=(0.0, 0.0))
+        if (gb.role == ROLE["screen"]).sum() > 0.05 * gb.cov.sum():
+            return meta["flat"]
+    return meta["view"]
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box=(104, 82), area=6800):
+    """The picture's size: fitted into [box], squarish ones held to about [area] px so all weigh alike."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1, view=model_view(sid)).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / (w * h)))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def model_edges(gb, crease=45.0, step=0.2, dl=0.14):
+    """render3d.edges, coarser: role changes, clear tone changes, real creases and steps. The
+    silhouette marks the pixels on both sides of the outline, so a line grown from it straddles
+    the edge like the glyphs' pen strokes; [keys] marks the inner edges with a key (button) on a side."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    lum = (gb.rgb_table @ np.array([0.299, 0.587, 0.114]))[np.maximum(gb.mat, 0)]
+    key = role == ROLE["button"]
+    sil, inner, keys = np.zeros_like(cov), np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        s = ca != cb
+        sil[a] |= s
+        sil[b] |= s
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((role[a] != role[b]) | (np.abs(lum[a] - lum[b]) > dl) | (dot < cc)
+                       | ((dot > 0.99999) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+        inner[b] |= e
+        k = e & (key[a] | key[b])
+        keys[a] |= k
+        keys[b] |= k
+    return sil, inner, keys
+
+
+def _blur_mask(m, r):
+    return np.asarray(Image.fromarray((m * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))) / 255.0
+
+
+def rose_ink(role, rgb):
+    """How much rose ink a part takes, as (alpha, 0, 0): screens and lamps the glyphs' soft fill
+    (pen.soft_c, ROSE at 150), dark parts a middle tint, mid-tone parts a light one, light parts
+    none. The model's own hues are dropped: only the two inks, plum lines and rose tints."""
+    if role in ("screen", "light"):
+        return (150, 0, 0)
+    y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255
+    return (100 if y < 0.36 else 50 if y < 0.66 else 0, 0, 0)
+
+
+@lru_cache(maxsize=None)
+def model_picture(sid, cy, selected=False, line_w=3.0, inner_w=1.6, inner_k=0.9, key_k=0.8, busy=0.42):
+    """[sid]'s model drawn like the duotone glyphs, 120 x 130 centred at (60, cy): rose tints by
+    part, an outline [line_w] px straddling the edge and inner lines [inner_w] px (faded where
+    they crowd), in plum ink, or white on the focused cells. A keyboard (a dense field of keys)
+    shows its keys as rows of [key_k] ink blocks, like the glyphs' keyboards, rather than a mesh
+    of faded edges. Returns (picture, shape): [shape]'s alpha covers the whole model, for the
+    offset body behind it."""
+    w, h = model_size(sid)
+    gb = render3d.gbuffer(sid, w + 6, h + 6, flat=True, view=model_view(sid), pad=3)
+    ss, cov, grow = gb.ss, gb.cov, render3d.grow
+    tint = render3d.colours(gb, rose_ink)[..., 0] * cov
+    sil, inner, key_e = model_edges(gb)
+    outline = grow(sil, (ss * line_w - 2) / 2).astype(np.float64)
+    but = (gb.role == ROLE["button"]) & cov
+    field = grow(_blur_mask(but, ss * 3) > 0.4, ss * 1.5) & cov
+    inner &= ~(key_e & field)
+    keys = but & field & ~grow(key_e, ss * 0.3)
+    lines = (grow(inner, (ss * inner_w - 2) / 2) & cov).astype(np.float64)
+    crowd = _blur_mask(lines, ss * 1.6) * 255
+    lines *= inner_k * np.clip((busy * 255 / np.maximum(crowd, 1)) ** 2, 0.4, 1.0)
+    ink = np.maximum(np.maximum(outline, lines), keys * key_k)
+    alpha = ink + tint * (1 - ink)
+    pen = np.array(WHITE if selected else INK) / 255.0
+    col = (pen * ink[..., None] + np.array(ROSE) / 255.0 * (tint * (1 - ink))[..., None]) / np.maximum(alpha, 1e-6)[..., None]
+    pic = render3d.place(render3d.down(gb, col, alpha), 60, cy)
+    shape = render3d.place(render3d.down(gb, np.ones(cov.shape + (3,)), np.maximum(cov, outline)), 60, cy)
+    return pic, shape
+
 
 class Theme(Style):
     name = "Sakura"
@@ -712,6 +814,18 @@ class Theme(Style):
         return finish(out)
 
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            # the glyphs' duotone below: plum on a pink body, or white on a rose one when focused
+            pic, shape = model_picture(sid, cy, selected)
+            body = silhouette(shape.getchannel("A"))
+            out = Image.new("RGBA", pic.size, (0, 0, 0, 0))
+            if selected:
+                place(out, _solid(pic.size, DEEP, body.point(lambda v: v * 220 // 255)), 3, 3)
+                out.alpha_composite(soft_shadow(pic, (170, 50, 96), 90, 1.2, 1.2))
+            else:
+                place(out, _solid(pic.size, PINK, body.point(lambda v: v * 140 // 255)), 3, 3)
+            out.alpha_composite(pic)
+            return out
         col = rgba(WHITE if selected else INK)
         if sid == "android":
             lines = self._android_lines(col, cy)

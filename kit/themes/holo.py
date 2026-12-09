@@ -1,14 +1,18 @@
 """Holo: Y2K holographic. Pearl surfaces washed with shifting lilac, sky, mint and peach foil,
 glossy jelly tiles and buttons, chrome swooshes, floating bubbles and sparkles; dark ink keeps
 every label readable."""
+import colorsys
 import math
 import random
 import struct
 import wave
+import zlib
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import (APPS, BADGES, GLYPHS, SS, TILES, Pen, S, Style, canvas, circle, finish, g_folder, hexc, line, poly,
                        rgba, rrect)
 
@@ -24,6 +28,10 @@ SHADOW = (110, 90, 180)
 FOIL = [(206, 190, 255), (178, 218, 255), (172, 244, 222), (255, 242, 190), (255, 210, 190), (255, 196, 230)]
 FOIL_STRONG = [(176, 146, 255), (128, 192, 255), (112, 228, 196), (255, 226, 136), (255, 172, 150), (255, 150, 210)]
 FOIL_DEEP = [(132, 96, 236), (64, 140, 230), (30, 168, 140), (214, 150, 20), (232, 104, 92), (220, 76, 160)]
+# a system model's mid and dark parts: FOIL_DEEP with apricot for its gold, which shades to brown,
+# and cobalt in the dark one (teal to rose through green would pass grey)
+FOIL_VIVID = [(146, 104, 240), (70, 140, 236), (36, 176, 156), (244, 158, 92), (238, 106, 128), (204, 92, 196)]
+FOIL_DARK = [(92, 60, 196), (40, 92, 196), (22, 124, 140), (30, 98, 172), (164, 58, 122), (140, 52, 176)]
 # each menu glyph gets its own jelly bubble
 BUBBLE = {"recent": (88, 156, 240), "favorite": (248, 132, 104), "game": (48, 184, 152), "emulators": (146, 106, 232),
           "retroarch": (236, 98, 166), "app": (236, 170, 40), "setting": (124, 134, 196)}
@@ -140,15 +148,20 @@ def foil(w, h, pal, span=320.0, angle=30.0, warp=0.16, phase=0.0, seed=0.0, x0=0
     t = (x * math.cos(a) + y * math.sin(a)) / span + phase
     t += warp * np.sin(2 * math.pi * (x * 0.55 + y * 0.3) / span + seed)
     t += warp * 0.7 * np.sin(2 * math.pi * (-x * 0.35 + y * 0.8) / (span * 0.8) + seed * 1.7 + 1.1)
+    c = cycle(t, pal)
+    out = np.concatenate([c, np.full((h, w, 1), 255, np.float32)], axis=-1)
+    return Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8), "RGBA")
+
+
+def cycle(t, pal):
+    """[pal] (0..255) cycling once per unit of [t], eased between steps: (..., 3) in t's dtype."""
     n = len(pal)
     idx = (t % 1.0) * n
     i0 = np.floor(idx).astype(np.int32) % n
     f = idx - np.floor(idx)
     f = f * f * (3 - 2 * f)
-    p = np.array(pal, dtype=np.float32)
-    c = p[i0] * (1 - f[..., None]) + p[(i0 + 1) % n] * f[..., None]
-    out = np.concatenate([c, np.full((h, w, 1), 255, np.float32)], axis=-1)
-    return Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8), "RGBA")
+    p = np.array(pal, dtype=t.dtype)
+    return p[i0] * (1 - f[..., None]) + p[(i0 + 1) % n] * f[..., None]
 
 
 def edge_fade(w, h, n=5):
@@ -248,6 +261,165 @@ def android_lines(col, cy, width=3.2):
     return finish(out)
 
 
+def model_box(sid, max_w=110, max_h=90, area=5600):
+    """The w x h a model is fitted into: as wide or tall as fits, but no bigger in area than
+    [area] (the box's area times the square root of how much of it the model covers), so
+    slabs, towers, boxes, handhelds and open shapes (a sword, a gun) weigh alike."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    aspect = bw / bh
+    w = min(max_w, max_h * aspect)
+    k = min(1.0, math.sqrt(area / (w * w / aspect * math.sqrt(cov.sum() / (bw * bh)))))
+    return max(8, int(round(w * k))), max(8, int(round(w * k / aspect)))
+
+
+def foil_phase(sid, rgb):
+    """Where on the foil cycle a model's icon is centred: at the foil colour nearest the
+    hardware's own hue when it has one (a purple GBA, a red Famicom), else by its name."""
+    c = rgb.mean(0)
+    if c.max() - c.min() > 0.1:
+        hue = colorsys.rgb_to_hsv(*c)[0]
+        dist = [min(abs(hue - h), 1 - abs(hue - h)) for h in (colorsys.rgb_to_hsv(*(v / 255 for v in f))[0] for f in FOIL_DEEP)]
+        return dist.index(min(dist)) / len(FOIL_DEEP)
+    return zlib.crc32(sid.encode()) % 360 / 360
+
+
+FINE_BITS, COARSE_BITS = (3, 4, 3, 3), (2, 2, 2, 2)   # Pillow's octree cubes for RGBA
+ICON_COLOURS = 32   # per system model icon: dithered, they read as smooth foil
+
+
+def octree_safe(pal, count, n):
+    """Indices of [pal] (RGBA uint8 rows, [count] pixels each) to keep, nudged in place so the
+    kit's octree quantizer (n colours) keeps every one as it is: one colour per cell of its
+    fine cube, and no more colours than [n] less the coarse cells they fill."""
+    def cell(c, bits):
+        return tuple(int(c[i]) >> (8 - bits[i]) for i in range(4))
+    used = {cell((0, 0, 0, 0), FINE_BITS)}
+    keep = []
+    for j in np.argsort(-count, kind="stable"):
+        c = pal[j].astype(int)
+        if cell(c, FINE_BITS) in used:   # step into the nearest free neighbouring cell
+            best = None
+            for i in range(4):
+                w = 256 >> FINE_BITS[i]
+                lo = c[i] // w * w
+                for v in (lo + w, lo - 1):
+                    if 0 <= v <= 255 and (best is None or abs(v - c[i]) < best[0]):
+                        d = c.copy()
+                        d[i] = v
+                        if cell(d, FINE_BITS) not in used:
+                            best = (abs(v - c[i]), d)
+            if best is None or best[0] > 24:
+                continue
+            pal[j] = best[1]
+        used.add(cell(pal[j], FINE_BITS))
+        keep.append(j)
+    while keep and len(keep) + 1 + len({cell(pal[j], COARSE_BITS) for j in keep} | {(0, 0, 0, 0)}) > n:
+        keep.pop()
+    return keep
+
+
+def kquant(im, k, n, dither=6.0, seed=1, iters=8, sample=4000):
+    """[im] reduced to at most [k] colours by k-means in premultiplied space, with a fine
+    ordered [dither] across the steps, which the kit's octree quantizer ([n] colours) keeps
+    exactly: on its own it bands the foil gradients into blotches."""
+    a = np.asarray(im.convert("RGBA"), dtype=np.float32).reshape(-1, 4)
+    vis = a[:, 3] > 0
+    X = np.concatenate([a[vis, :3] * (a[vis, 3:4] / 255), a[vis, 3:4]], 1)
+    if len(X) == 0:
+        return im
+    rng = np.random.default_rng(seed)
+    smp = X[rng.choice(len(X), sample, replace=False)] if len(X) > sample else X.copy()
+    k = min(k, n - 1, len(np.unique(smp, axis=0)))
+
+    def nearest(P, C):  # plain differences, no BLAS: the same labels on every machine
+        return ((P[:, None, :] - C[None, :, :]) ** 2).sum(2).argmin(1)
+    C = [smp[rng.integers(len(smp))]]
+    d2 = ((smp - C[0]) ** 2).sum(1)
+    for _ in range(1, k):
+        C.append(smp[rng.choice(len(smp), p=d2 / d2.sum())] if d2.sum() > 0 else smp[rng.integers(len(smp))])
+        d2 = np.minimum(d2, ((smp - C[-1]) ** 2).sum(1))
+    C = np.array(C)
+    for _ in range(iters):
+        lab = nearest(smp, C)
+        cnt = np.bincount(lab, minlength=k)
+        for c in range(4):
+            C[:, c] = np.where(cnt > 0, np.bincount(lab, weights=smp[:, c], minlength=k) / np.maximum(cnt, 1), C[:, c])
+    al = np.clip(C[:, 3:4], 1, 255)
+    pal = np.concatenate([np.clip(C[:, :3] * 255 / al, 0, 255), al], 1).round().astype(np.uint8)
+    keep = octree_safe(pal, np.bincount(nearest(smp, C), minlength=k), n)
+    pal = pal[keep]
+    C = np.concatenate([pal[:, :3] * (pal[:, 3:4] / 255.0), pal[:, 3:4]], 1).astype(np.float32)
+    bayer = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], np.float32) / 16 - 15 / 32
+    d = np.tile(bayer, (im.height // 4 + 1, im.width // 4 + 1))[:im.height, :im.width].reshape(-1)[vis]
+    X[:, :3] += (d * dither)[:, None] * (X[:, 3:4] / 255)
+    out = np.zeros(a.shape, dtype=np.uint8)
+    out[vis] = pal[nearest(X, C)]
+    return Image.fromarray(out.reshape(im.height, im.width, 4), "RGBA")
+
+
+def holo_model(sid, cy):
+    """[sid]'s model lit like foil: its own light and dark parts kept as pearl and deep
+    tones, the hue turning with the surface's angle and drifting across the icon, a pearl
+    highlight, ink edges. A 120 x 130 layer, centred at (60, cy)."""
+    w, h = model_box(sid)
+    gb = render3d.gbuffer(sid, w, h)
+    ss, cov = gb.ss, gb.cov
+    n = gb.normal
+    nx, ny, nz = n @ gb.right, n @ gb.up, n @ gb.d
+    # icon coordinates, so every icon shares the cells' foil direction
+    y, x = np.mgrid[0:gb.H, 0:gb.W].astype(np.float64) / ss
+    x += 60 - w / 2
+    y += cy - h / 2
+    t = (x * 0.47 + y * 0.88) / 150.0 + 0.34 * nx - 0.28 * ny + 0.16 * nz
+    base = render3d.colours(gb)
+    t += foil_phase(sid, base[cov]) - t[cov].mean()
+    lum = base @ np.array([0.299, 0.587, 0.114])
+    # the hardware's dark, mid and light parts become deep, vivid and pearl foil
+    s = np.clip((lum - 0.08) / 0.72, 0, 1)[..., None] ** 0.8
+    # on dark parts the hue turns faster with the surface, like black holographic film
+    turn = (0.21 * nx - 0.17 * ny + 0.10 * nz) * np.clip(1 - s[..., 0] / 0.42, 0, 1)
+    td = t + turn + 0.08
+    pearl = cycle(t, FOIL_STRONG) / 255.0
+    pearl = pearl + (1 - pearl) * 0.15
+    vivid = cycle(t + turn + 0.04, FOIL_VIVID) / 255.0
+    vivid = vivid + (1 - vivid) * 0.22
+    deep = cycle(td, FOIL_DARK) / 255.0
+    deep = deep * 0.8 + np.array(INK) / 255.0 * 0.2
+    lo = np.clip(s / 0.42, 0, 1)
+    hi = np.clip((s - 0.42) / 0.58, 0, 1)
+    col = np.where(s < 0.42, deep + (vivid - deep) * lo, vivid + (pearl - vivid) * hi)
+    # a trace of the hardware's own colour (red Famicom), more on coloured details (purple buttons)
+    detail = np.isin(gb.role, [render3d.ROLE_ID[r] for r in ("accent", "button", "light")])[..., None]
+    col = col + (base - lum[..., None]) * np.where(detail, 0.6, 0.35)
+    # shade with a lilac tint, so pastel stays pastel and dark stays dark
+    lk, _ = render3d.light_dirs(gb)
+    dark = np.clip(0.62 - 0.55 * np.clip(n @ lk, 0, 1) - 0.12 * ny, 0, 1) * 0.6
+    col = col * (1 - dark[..., None] * (1 - np.array([0.70, 0.62, 0.92])))
+    # screens: dark glass, so they stand out from any shell
+    screen = (gb.role == render3d.ROLE_ID["screen"])[..., None]
+    col = np.where(screen, deep * 0.8 + vivid * 0.2, col)
+    # a pearl glint sweeping across, brightest on faces turned to the light
+    half = lk + gb.d
+    half /= np.linalg.norm(half)
+    u = (x * 0.8 - y * 0.6 - 4) / 120.0
+    glint = np.where(screen[..., 0], np.exp(-((u - 0.02) / 0.07) ** 2) * 0.6 + 0.1,
+                     (np.exp(-((u - 0.02) / 0.09) ** 2) * 0.7 + 0.1) * np.clip(n @ half, 0, 1) ** 3.5)
+    # dark parts catch a pastel sheen of their own hue rather than a grey one
+    sheen = 0.55 * (1 - s[..., 0]) * np.clip(n @ half, 0, 1) ** 3 * ~screen[..., 0]
+    col = col + (deep + (1 - deep) * 0.6 - col) * sheen[..., None]
+    col = col + (1 - col) * glint[..., None]
+    col = np.clip(col, 0, 1)
+    sil, inner = render3d.edges(gb)
+    ink = np.array(INK) / 255.0
+    inner_m = render3d.grow(inner, ss * 0.35) & cov
+    col = np.where(inner_m[..., None], col * 0.62 + ink * 0.38, col)
+    col = np.where((render3d.grow(sil, ss * 1.7) & cov)[..., None], ink, col)
+    pic = render3d.down(gb, col, cov.astype(np.float64))
+    return render3d.place(pic, 60, cy)
+
+
 # ---- the theme -----------------------------------------------------------------------------
 
 class Theme(Style):
@@ -270,7 +442,7 @@ class Theme(Style):
     font_file = "Kodchasan-Bold.ttf"
     font_license = "OFL-Kodchasan.txt"
     title_size, hint_size, list_size, grid1x4, grid3x4, battery_size = 27, 25, 24, 22, 15, 17
-    icon_quant = 64
+    icon_quant = 64      # system models arrive reduced by kquant
     sel_icons = True
 
     def config(self):
@@ -697,6 +869,14 @@ class Theme(Style):
         return finish(im)
 
     def icon_picture(self, sid, selected, cy):
+        if models.has(sid):
+            pic = holo_model(sid, cy)
+            if not selected:
+                return over(soft_shadow(pic, SHADOW, 90, 2, 2), pic)
+            # on the foil of a focused cell: a white pearl sticker under the model
+            sil = silhouette(pic.getchannel("A"), 3)
+            body = solid(pic.size, WHITE, sil.point(lambda v: v * 235 // 255))
+            return over(Image.new("RGBA", pic.size, (255, 255, 255, 0)), soft_shadow(body, SHADOW, 90, 2, 2), body, pic)
         if not selected:
             lines = self._lines(sid, rgba(INK), (150, 120, 240, 110), cy)
             return self._holo_body(lines, alpha=150, span=100)
@@ -715,7 +895,7 @@ class Theme(Style):
         out = self.icon_picture(sid, selected, 52 if label else 62)
         if label:
             out = Image.alpha_composite(out, self.badge(label, selected))
-        return out
+        return kquant(out, ICON_COLOURS, self.icon_quant) if models.has(sid) else out
 
     def badge(self, label, selected):
         f = self.font(13)

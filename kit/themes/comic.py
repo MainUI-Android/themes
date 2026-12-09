@@ -1,13 +1,17 @@
 """Comic: a pop-art comic page. Cyan Ben-Day dots, bold black ink, flat CMYK colour, tilted
 panels, caption boxes and speech balloons; the focused panel bursts out in yellow."""
+import colorsys
 import math
 import random
 import struct
 import wave
 import zlib
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, SS, Pen, Style, finish, hexc, lerp, rgba, system_ids
 
 INK = (22, 20, 28)
@@ -23,6 +27,7 @@ GREEN = (0, 170, 92)
 ORANGE = (255, 138, 0)
 GREY = (70, 70, 82)
 WHITE = (255, 255, 255)
+PURPLE = (124, 76, 214)
 TILT = {"recent": -1.6, "favorite": 1.3, "game": -1.1, "emulators": 1.6, "retroarch": -1.3, "app": 1.1, "setting": -1.5}
 ICON_BODY = [CYAN, RED, YELLOW, MAGENTA, GREEN, ORANGE, BLUE]
 DETAIL = {CYAN: YELLOW, RED: CYAN_L, YELLOW: CYAN_L, MAGENTA: YELLOW, GREEN: YELLOW, ORANGE: CYAN_L, BLUE: YELLOW}
@@ -283,6 +288,160 @@ def enclosed(walls, w, h):
     ImageDraw.floodfill(pad, (0, 0), 128)
     inside = pad.crop((1, 1, w2 + 1, h2 + 1)).point(lambda v: 255 if v == 0 else 0)
     return inside.filter(ImageFilter.MaxFilter(3)).resize((w * SS, h * SS), Image.BILINEAR)
+
+
+# ---- system pictures from the 3D models ----------------------------------------------------
+
+LIME = (150, 204, 40)
+HUES = [(colorsys.rgb_to_hsv(*(v / 255 for v in c))[0], c)
+        for c in (RED, ORANGE, YELLOW, LIME, GREEN, CYAN, BLUE, PURPLE, MAGENTA)]
+CREAM = (250, 230, 172)
+NEUTRALS = ((0.78, (252, 252, 248)), (0.55, (208, 216, 230)), (0.3, (132, 142, 166)), (0.0, (42, 44, 62)))
+SCREEN = (44, 84, 176)
+BLACK_LIT = (36, 42, 78)    # black plastic is printed blue-black: this where the light falls,
+SHEEN = (84, 112, 196)      # this on its edges in the light,
+CREASE = (55, 64, 102)      # this on its other edges (ink would vanish on it)
+GLINT = (150, 186, 244)
+
+
+def tones(role, rgb):
+    """(lit, flat, dots): a part of the hardware in four-colour print: its colour where the
+    light falls, its flat colour and the colour of the dots in its shadows."""
+    r, g, b = (v / 255 for v in rgb)
+    hue, sat, val = colorsys.rgb_to_hsv(r, g, b)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    if role == "hole":
+        return INK, INK, INK
+    if sat < 0.18 or val < 0.16:
+        base = next(c for lo, c in NEUTRALS if lum >= lo)
+        if role == "screen" and lum < 0.55:
+            base = SCREEN
+    elif 0.03 < hue < 0.17 and sat < 0.42 and val > 0.5:
+        base = CREAM
+    elif role == "wood":
+        base = (178, 98, 40)
+    else:
+        base = min(HUES, key=lambda hc: min(abs(hc[0] - hue), 1 - abs(hc[0] - hue)))[1]
+        if val < 0.42:
+            base = lerp(base, INK, 0.4)
+        elif sat < 0.45 and val > 0.7:
+            base = lerp(base, WHITE, 0.45)
+    if base == NEUTRALS[-1][1]:
+        return BLACK_LIT, base, INK
+    shade = CYAN if min(base) > 235 else dark(base, 0.42)
+    return lerp(base, WHITE, 0.22), base, shade
+
+
+def spread(mask, r):
+    """Boolean [mask] grown by a disc of radius [r] px."""
+    R = int(math.ceil(r))
+    if R < 1:
+        return mask
+    H, W = mask.shape
+    c = np.zeros((H + 2 * R, W + 2 * R + 1), dtype=np.int32)
+    np.cumsum(np.pad(mask, R), axis=1, out=c[:, 1:])
+    out = np.zeros_like(mask)
+    rows = {}
+    for dy in range(-R, R + 1):
+        hw = int(math.floor(math.sqrt(max(0.0, r * r - dy * dy))))
+        if hw not in rows:
+            rows[hw] = (c[:, R + hw + 1:R + hw + 1 + W] - c[:, R - hw:R - hw + W]) > 0
+        out |= rows[hw][R + dy:R + dy + H]
+    return out
+
+
+def model_box(sid, max_w=106, max_h=104, area=6000, line=4.3, heavy=1.2):
+    """The w x h a model is drawn in: as big as fits, but no more than [area] 1x px once inked."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    aspect = bw / bh
+    p = int(math.ceil((line + heavy) * bw / 8)) + 2
+    cov = np.pad(cov[ys.min():ys.max() + 1, xs.min():xs.max() + 1], p)
+
+    def inked(w):
+        s = w / bw   # 1x px per probe px
+        ink = spread(cov, line / s)
+        q = int(round(heavy / s))
+        if q:
+            ink[q:, q:] |= ink[:-q, :-q]
+        return ink.sum() * s * s
+
+    w = min(max_w, max_h * aspect)
+    if inked(w) > area:
+        lo, hi = 8.0, w
+        for _ in range(12):
+            w = (lo + hi) / 2
+            lo, hi = (w, hi) if inked(w) <= area else (lo, w)
+        w = lo
+    return max(8, int(round(w))), max(8, int(round(w / aspect)))
+
+
+def comic_model(sid, cy, line=4.3, heavy=1.2, spacing=3.4, rim=1.0):
+    """[sid]'s model as a comic drawing (120 x 130): flat four-colour print, lighter where the
+    light falls, Ben-Day dots growing into the shadows, glare on screens, bold ink round it
+    (heavier on the shadow side) and on its edges."""
+    w, h = model_box(sid)
+    gb = render3d.gbuffer.__wrapped__(sid, w, h)   # one-off size: kept out of the shared cache
+    H, W = gb.H, gb.W
+    ox, oy = int(round(S(60 - heavy / 2))) - W // 2, int(round(S(cy - heavy / 2))) - H // 2
+    cov = gb.cov
+    tab = np.array([tones(render3d.ROLES[gb.role_table[i]], tuple(int(round(v * 255)) for v in c))
+                    for i, c in enumerate(gb.rgb_table)], dtype=np.float64)
+    m = np.maximum(gb.mat, 0)
+    lit, base, shade = tab[m, 0], tab[m, 1], tab[m, 2]
+    lk, _ = render3d.light_dirs(gb)
+    k = np.clip(gb.normal @ lk, 0, 1) * 0.75 + np.clip(gb.normal @ gb.d, 0, 1) * 0.25
+    # one dot grid for every picture, turned 45 degrees, in the layer's 1x px
+    ys, xs = np.mgrid[0:H, 0:W]
+    x, y = (xs + ox + 0.5) / SS, (ys + oy + 0.5) / SS
+    u, v = (x + y) / (spacing * math.sqrt(2)), (y - x) / (spacing * math.sqrt(2))
+    dist = np.hypot(u - np.round(u), v - np.round(v)) * spacing
+    # the dots grow towards the lower right, as on the theme's flat pictures, and into the shadows
+    by, bx = np.nonzero(cov)
+    t = ((xs - bx.min()) + (ys - by.min())) / max(1, (bx.max() - bx.min()) + (by.max() - by.min()))
+    rad = np.select([k >= 0.62, k >= 0.3, k >= 0.08],
+                    [np.clip((t - 0.75) * 3, 0, 0.7), np.clip((t - 0.45) * 2.6, 0, 1.0), 1.0 + 0.4 * t], 1.55)
+    col = np.where((k >= 0.62)[..., None], lit, base)
+    col = np.where((dist < rad)[..., None], shade, col)
+    # glare: two white streaks across each screen big enough to hold them
+    scr = gb.role == render3d.ROLE_ID["screen"]
+    for i in np.unique(gb.mat[scr]):
+        sm = gb.mat == i
+        sy, sx = np.nonzero(sm)
+        if sx.max() - sx.min() < 12 * SS or sy.max() - sy.min() < 9 * SS:
+            continue
+        s = sx + sy
+        t = ((xs + ys) - s.min()) / max(1, s.max() - s.min())
+        streak = sm & (((t > 0.2) & (t < 0.33)) | ((t > 0.4) & (t < 0.46)))
+        col = np.where(streak[..., None], np.array(WHITE, dtype=np.float64), col)
+    sil, inner = render3d.edges(gb)
+    inn = render3d.grow(inner, SS * 0.35) & cov
+    black = (lit == BLACK_LIT).all(-1)
+    darkm = black | (base == INK).all(-1)
+    lightm = spread(~darkm & cov, SS * 0.5)
+    col = np.where(inn[..., None], np.array(INK, dtype=np.float64), col)
+    away = inn & ~spread(~darkm & cov, SS * 0.9)
+    col = np.where(away[..., None], np.array(CREASE, dtype=np.float64), col)
+    sheen = away & spread((k >= 0.62) & black & ~inn, SS * 0.6)
+    col = np.where(sheen[..., None], np.array(SHEEN, dtype=np.float64), col)
+    # black plastic keeps a glint along its upper left edges, so the outline cannot swallow it
+    q = int(round(rim * SS))
+    if q:
+        held = np.zeros_like(cov)
+        held[q:, q:] = cov[:-q, :-q]
+        col = np.where((cov & ~held & darkm & ~lightm)[..., None], np.array(GLINT, dtype=np.float64), col)
+    p = int(math.ceil((line + heavy) * SS)) + 2
+    cv = np.pad(cov, p)
+    rgb = np.where(cv[..., None], np.pad(col, ((p, p), (p, p), (0, 0))), np.array(INK, dtype=np.float64))
+    ink = spread(cv, line * SS)
+    q = int(round(heavy * SS))
+    if q:   # the line thickens on the shadow side, as an inker draws it
+        ink[q:, q:] |= ink[:-q, :-q]
+    pic = Image.fromarray(np.dstack([rgb, np.where(ink, 255, 0)]).astype(np.uint8), "RGBA")
+    im = clear(120, 130)
+    im.alpha_composite(pic, (ox - p, oy - p))
+    return finish(im)
 
 
 class Theme(Style):
@@ -611,6 +770,8 @@ class Theme(Style):
         return out
 
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            return comic_model(sid, cy)
         draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         x0, y0, x1, y1 = (v / SS for v in self._layers(draw, 60, cy, 1.0)[0].getbbox())
         k = min(1.12, 55 / max(60 - x0, x1 - 60), (cy - 5) / (cy - y0), (125 - cy) / (y1 - cy))
@@ -625,6 +786,7 @@ class Theme(Style):
             body = ImageChops.lighter(body, core)
         body = ImageChops.subtract(body, soft)
         st = Ink(clear(120, 130), 0, 0)
+        st.im = layer(st.im, INK, shift(ImageChops.lighter(la, body), 1.2, 1.2))   # shadow side heavier, as on models
         st.im = layer(st.im, fill, body)
         st.shade(body, dark(fill, 0.25), 0.9)
         st.im = layer(st.im, detail, soft)

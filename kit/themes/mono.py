@@ -1,8 +1,12 @@
 """Mono: true black, hairline drawings, white focus brackets, IBM Plex Sans."""
 import math
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import (APPS, GLYPHS, SS, TILES, Pen, S, Style, arc, canvas, circle, finish, g_folder, hexa, hexc,
                        line, poly, rgba, rrect)
 
@@ -78,6 +82,125 @@ def g_history(d, cx, cy, s, c, w):
 
 
 GLYPH = dict(TILES, retroarch=g_invader, recent=g_history)
+
+# ---- system pictures from the 3D models: hairline drawings ------------------------------------
+ROLE = render3d.ROLE_ID
+DETAIL = [ROLE[r] for r in ("button", "light", "hole")]   # drawn solid when small (keys, slots, LEDs)
+
+
+@lru_cache(maxsize=None)
+def model_view(sid):
+    """A handheld (thin, a screen on its face) from the front; anything else orthographic from its 3D view."""
+    meta, m = models.meta(sid), models.load(sid)
+    used = np.array(m.verts)[sorted({i for t in m.tris for i in t[:3]})]
+    ext = used.max(0) - used.min(0)
+    if ext[2] <= 0.5 * min(ext[0], ext[1]):
+        gb = render3d.gbuffer(sid, 60, 60, flat=True, ss=1, view=(0.0, 0.0))
+        if (gb.role == ROLE["screen"]).sum() > 0.05 * gb.cov.sum():
+            return meta["flat"]
+    return meta["view"]
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box=(108, 94), area=5650):
+    """The picture's size: fitted into [box], held to about [area] px (its box's area times the
+    square root of how much of it the drawing encloses) so slabs, handhelds and open shapes weigh alike."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1, view=model_view(sid)).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / (w * h * math.sqrt(cov.sum() / (w * h)))))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def model_edges(gb, crease=45.0, step=0.2, dl=0.14):
+    """render3d.edges, coarser: only role changes, clear tone changes, real creases and steps draw."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    lum = (gb.rgb_table @ np.array([0.299, 0.587, 0.114]))[np.maximum(gb.mat, 0)]
+    sil, inner = np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        sil[a] |= ca & ~cb
+        sil[b] |= cb & ~ca
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((role[a] != role[b]) | (np.abs(lum[a] - lum[b]) > dl) | (dot < cc)
+                       | ((dot > 0.99999) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+        inner[b] |= e   # both sides: an even width, centred on the edge
+    return sil, inner
+
+
+def components(mask):
+    """4-connected regions of [mask]: a label per pixel (-1 outside), by runs and union-find."""
+    parent, rows, prev = [], [], []
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    m8 = mask.astype(np.int8)
+    for y in range(mask.shape[0]):
+        d = np.diff(np.concatenate(([0], m8[y], [0])))
+        cur, j = [], 0
+        for s, e in zip(np.flatnonzero(d == 1).tolist(), np.flatnonzero(d == -1).tolist()):
+            rid = len(parent)
+            parent.append(rid)
+            while j < len(prev) and prev[j][1] <= s:
+                j += 1
+            k = j
+            while k < len(prev) and prev[k][0] < e:
+                a, b = root(prev[k][2]), root(rid)
+                parent[max(a, b)] = min(a, b)
+                k += 1
+            cur.append((s, e, rid))
+        rows.append(cur)
+        prev = cur
+    lab = np.full(mask.shape, -1, dtype=np.int32)
+    for y, cur in enumerate(rows):
+        for s, e, rid in cur:
+            lab[y, s:e] = root(rid)
+    return lab
+
+
+def small_parts(mask, ss, area=70, thick=3.2, length=40):
+    """The regions of [mask] small enough to draw solid: under [area] px, or slots under [thick] x [length] px."""
+    lab = components(mask)
+    ys, xs = np.nonzero(lab >= 0)
+    if not len(ys):
+        return mask
+    _, inv = np.unique(lab[ys, xs], return_inverse=True)
+    n = inv.max() + 1
+    size = np.bincount(inv) / (ss * ss)
+    lo = np.full((2, n), 1 << 30)
+    hi = np.full((2, n), -1)
+    for i, v in enumerate((xs, ys)):
+        np.minimum.at(lo[i], inv, v)
+        np.maximum.at(hi[i], inv, v)
+    span = ((hi - lo).max(0) + 1) / ss
+    keep = (size <= area) | ((size / span <= thick) & (span <= length))
+    out = np.zeros_like(mask)
+    out[ys[keep[inv]], xs[keep[inv]]] = True
+    return out
+
+
+def model_picture(sid, color, cy, line_w=1.5, inner_w=1.0, screen=0.2, busy=0.42):
+    """The model as a hairline drawing: outline [line_w] px, inner edges [inner_w] px (faded where they
+    crowd), screens tinted [screen], small keys, buttons, slots and lights solid."""
+    w, h = model_size(sid)
+    gb = render3d.gbuffer(sid, w + 2, h + 2, flat=True, view=model_view(sid), pad=1)
+    ss, cov, grow = gb.ss, gb.cov, render3d.grow
+    sil, inner = model_edges(gb)
+    outline = grow(sil, ss * line_w - 1) & cov
+    solid = small_parts(np.isin(gb.role, DETAIL) & cov & ~inner, ss)
+    fill = solid & ~grow(sil, ss * line_w + 1)
+    lines = (grow(inner & ~grow(solid, ss * 1.0), (ss * inner_w - 2) / 2) & cov).astype(np.float64)
+    crowd = np.asarray(Image.fromarray((lines * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(ss * 1.6)))
+    lines *= np.clip((busy * 255 / np.maximum(crowd, 1)) ** 2, screen, 1.0)
+    alpha = np.maximum.reduce([(gb.role == ROLE["screen"]) * screen, fill * 1.0, lines, outline * 1.0])
+    pic = render3d.down(gb, np.broadcast_to(np.array(color[:3]) / 255.0, cov.shape + (3,)), alpha)
+    return render3d.place(pic, 60, cy)
 
 
 class Theme(Style):
@@ -303,8 +426,10 @@ class Theme(Style):
 
     # ---- system and app icons ---------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
-        im = canvas(120, 130)
         col = rgba(WHITE if selected else (0x92, 0x92, 0x92))
+        if sid != "search" and models.has(sid):
+            return model_picture(sid, col, cy)
+        im = canvas(120, 130)
         draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         draw(HairPen(ImageDraw.Draw(im), 60, cy, col, SS))
         if sid == "android":  # solid shapes (with navy eyes) to a hairline outline

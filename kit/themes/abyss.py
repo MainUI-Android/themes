@@ -5,8 +5,11 @@ import random
 import struct
 import wave
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import (APPS, GLYPHS, SS, TILES, Pen, S, Style, arc, canvas, circle, finish, glow,
                        lerp, line, mask_rrect, poly, rgba, rrect)
 
@@ -240,6 +243,119 @@ def duo_fill(d, key, cx, cy, s, fill, deep):
         circle(d, cx, cy, s * 0.3, fill=deep)
     elif key == "retroarch":    # g_expert's pixels grown until they merge into one body
         invader(d, cx, cy, s, 1.0, fill)
+
+
+# ---- system pictures: the 3D models as glowing line drawings in dark water -------------------
+
+def _f(c):
+    return np.array(c[:3], dtype=np.float64) / 255.0
+
+
+def model_box(sid, max_w=106, max_h=96, area=5900):
+    """The w x h a model's 3D view is fitted into: as wide or tall as fits, held to about [area]
+    px of picture (between its bounding box and what it covers), so slabs, towers and handhelds
+    weigh alike: slanted keyboards and gappy shapes are not left small, nor full-face handhelds
+    big."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    w, h = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    k = min(max_w / w, max_h / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, int(round(w * k))), max(8, int(round(h * k)))
+
+
+def _density(mask, ss):
+    """How much of the neighbourhood (about 2.5 output px) of each pixel [mask] covers, 0..1."""
+    d = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.BoxBlur(ss * 2.5))
+    return np.asarray(d, dtype=np.float64) / 255.0
+
+
+def model_drawing(sid, cy, width=2.6, inner_w=1.5, fine_w=0.5, pad=2):
+    """[sid]'s model in its 3D view as a 120 x 130 layer centred at (60, cy): dark glass lit from
+    the surface above, aqua inner edges (crowded ones drawn with a finer pen, and fading to a tone
+    where even that crowds), a foam outline with a bloom, lit screens."""
+    w, h = model_box(sid)
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, pad=pad)
+    ss, cov = gb.ss, gb.cov
+    n = gb.normal
+    lit = np.clip(0.5 + 0.5 * n[..., 1], 0, 1) * 0.75 + 0.25 * np.clip(n @ gb.d, 0, 1)
+    depth = 1.0 - 0.35 * np.arange(gb.H)[:, None] / gb.H
+    t = np.clip(lit * depth, 0, 1)[..., None]
+    lo, mid, hi = _f((3, 24, 50)), _f((8, 56, 86)), _f((14, 112, 134))
+    col = np.where(t < 0.5, lo + (mid - lo) * t / 0.5, mid + (hi - mid) * (t - 0.5) / 0.5)
+    alpha = cov * 0.72 * (0.6 + 0.4 * t[..., 0])
+    screen = (gb.role == render3d.ROLE_ID["screen"]) & cov
+    col = np.where(screen[..., None], _f((110, 246, 236)), col)
+    alpha = np.where(screen, 0.8, alpha)
+    sil, inner = render3d.edges(gb)
+    outer = render3d.grow(sil, ss * width / 2) & cov
+    inn = render3d.grow(inner, ss * inner_w / 2) & cov & ~outer
+    fine = render3d.grow(inner, ss * fine_w / 2) & cov & ~outer
+    # ribs, vents and keyboards: where the full pen would merge edges ~2 px apart into one band
+    # (a PS2's ribbed front), a finer pen keeps them apart; where even that crowds (keyboards)
+    # they fade to a tone
+    crowd = np.clip((_density(inn, ss) - 0.4) / 0.2, 0, 1)
+    pen = np.where(fine, 1.0, inn * (1.0 - crowd))
+    fade = 1.0 - 0.6 * np.clip((_density(fine, ss) - 0.3) / 0.25, 0, 1)
+    body = render3d.place(render3d.down(gb, col, alpha), 60, cy)
+    ink = render3d.place(render3d.down(gb, np.where(outer[..., None], _f(FOAM), _f(AQUA)),
+                                       np.where(outer, 1.0, pen * fade)), 60, cy)
+    rim = render3d.place(render3d.down(gb, np.ones(cov.shape + (3,)), outer.astype(np.float64)), 60, cy)
+    bloom = rim.getchannel("A").filter(ImageFilter.GaussianBlur(2.0)).point(lambda a: min(255, a * 7 // 10))
+    return Image.alpha_composite(Image.alpha_composite(body, solid(body.size, rgba(AQUA), bloom)), ink)
+
+
+def octree_safe(im, n, iters=8):
+    """[im] reduced to at most [n] RGBA colours (k-means on premultiplied colour), no two in one
+    cell of the kit's octree quantizer (red, blue and alpha in steps of 32, green in 16): it then
+    keeps them as they are, where it would average each cell and band a soft glow into flat
+    rings. Colliding faint colours move to a free cell nearby, others merge."""
+    a = np.asarray(im.convert("RGBA"), dtype=np.float64).reshape(-1, 4)
+    vis = a[:, 3] >= 1
+    X = np.concatenate([a[vis, :3] * a[vis, 3:] / 255, a[vis, 3:]], 1)
+    if not len(X):
+        return Image.new("RGBA", im.size, (0, 0, 0, 0))
+
+    def nearest(P, C):  # plain differences, no BLAS: the same labels on every machine
+        return ((P[:, None, :] - C[None, :, :]) ** 2).sum(2).argmin(1)
+    k = min(n - 1, len(np.unique(X, axis=0)))
+    rng = np.random.default_rng(1)
+    C = [X[rng.integers(len(X))]]
+    d2 = ((X - C[0]) ** 2).sum(1)
+    for _ in range(1, k):
+        C.append(X[rng.choice(len(X), p=d2 / d2.sum())] if d2.sum() > 0 else X[rng.integers(len(X))])
+        d2 = np.minimum(d2, ((X - C[-1]) ** 2).sum(1))
+    C = np.array(C)
+    for _ in range(iters):
+        lab = nearest(X, C)
+        cnt = np.bincount(lab, minlength=k)
+        for c in range(4):
+            C[:, c] = np.where(cnt > 0, np.bincount(lab, weights=X[:, c], minlength=k) / np.maximum(cnt, 1), C[:, c])
+    cnt = np.bincount(nearest(X, C), minlength=k)
+    taken, pal = {(0, 0, 0, 0)}, []
+
+    def cell(c):
+        return c[0] >> 5, c[1] >> 4, c[2] >> 5, c[3] >> 5
+    for i in np.argsort(-cnt, kind="stable"):
+        if not cnt[i]:
+            continue
+        al = max(1, int(round(C[i, 3])))
+        rgb = np.clip(np.round(C[i, :3] * 255 / al), 0, 255).astype(int)
+        best = None
+        for dr, dg, db in ((0, 0, 0), (0, -16, 0), (0, 16, 0), (-32, 0, 0), (32, 0, 0), (0, 0, -32), (0, 0, 32),
+                           (0, -32, 0), (0, 32, 0)):
+            c = (int(np.clip(rgb[0] + dr, 0, 255)), int(np.clip(rgb[1] + dg, 0, 255)), int(np.clip(rgb[2] + db, 0, 255)), al)
+            err = math.hypot(c[0] - rgb[0], c[1] - rgb[1], c[2] - rgb[2]) * al / 255
+            if cell(c) not in taken and err <= 3.0:
+                best = c
+                break
+        if best:
+            taken.add(cell(best))
+            pal.append(best)
+    P = np.array(pal, dtype=np.float64)
+    Cp = np.concatenate([P[:, :3] * P[:, 3:] / 255, P[:, 3:]], 1)
+    out = np.zeros(a.shape, dtype=np.uint8)
+    out[vis] = P.astype(np.uint8)[nearest(X, Cp)]
+    return Image.fromarray(out.reshape(im.height, im.width, 4), "RGBA")
 
 
 # ---- the theme ----------------------------------------------------------------------------
@@ -755,6 +871,8 @@ class Theme(Style):
 
     # ---- system and app icons -------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            return glow(model_drawing(sid, cy), rgba(AQUA, 120 if selected else 90), 4)
         im = canvas(120, 130)
         pen = Pen(ImageDraw.Draw(im), 60, cy, rgba(FOAM, 250), SS, w=3.5)
         pen.soft_c = rgba(AQUA, 165 if not selected else 200)
@@ -763,7 +881,7 @@ class Theme(Style):
         return glow(out, rgba(AQUA, 120 if selected else 80), 4)
 
     def system_icon(self, sid, selected):
-        return self.icon_picture(sid, selected, 64)
+        return octree_safe(self.icon_picture(sid, selected, 64), self.icon_quant)
 
     def app_icon(self, key):
         n = 96

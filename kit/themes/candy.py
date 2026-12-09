@@ -4,9 +4,13 @@ import math
 import random
 import struct
 import wave
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, MENU_TILES, SS, Pen, S, Style, finish, hexc, lerp, rgba, system_ids
 
 CREAM = (255, 246, 233)
@@ -32,6 +36,7 @@ APP_COLOR = {"activity": YELLOW, "download": SKY, "folder": ORANGE, "gallery": P
 # and the second colour for their details
 ICON_BODY = [PINK, MINT, YELLOW, PURPLE, RED, SKY, ORANGE]
 DETAIL = {PINK: SKY, YELLOW: PINK, MINT: YELLOW, SKY: YELLOW, PURPLE: MINT, ORANGE: SKY, RED: YELLOW}
+THIRD = {PINK: YELLOW, YELLOW: SKY, MINT: PINK, SKY: PINK, PURPLE: YELLOW, ORANGE: MINT, RED: SKY}
 
 
 def pale(c, t=0.72):
@@ -358,6 +363,177 @@ def candy_picture(w, h, cx, cy, draw_fn, body, detail, sc=1.0, k=1.3, drop=(3, 3
     out = layer(out, WHITE, other)
     out = layer(out, INK, la)
     return finish(out)
+
+
+# ---- system pictures from the 3D models: flat candy stickers ----------------------------------
+
+ROLE = render3d.ROLE_ID
+
+
+def lum(rgb):
+    return (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+
+
+@lru_cache(maxsize=None)
+def handheld(sid):
+    """Thin, with a screen on its face (any real one: a Microvision's is a small window in the
+    cartridge over its face; the objects that stand for engines have none)."""
+    m = models.load(sid)
+    used = np.array(m.verts)[sorted({i for t in m.tris for i in t[:3]})]
+    ext = used.max(0) - used.min(0)
+    if ext[2] > 0.5 * min(ext[0], ext[1]):
+        return False
+    gb = render3d.gbuffer(sid, 60, 60, flat=True, ss=1, view=(0.0, 0.0))
+    return bool((gb.role == ROLE["screen"]).sum() > 0.02 * gb.cov.sum())
+
+
+def model_view(sid):
+    """A handheld from the front; anything else orthographic from its 3D view."""
+    return models.meta(sid)["flat" if handheld(sid) else "view"]
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box=(102, 96), area=5800):
+    """Fitted into [box], held to about [area] px of picture (between its bounding box and what
+    it covers), so slabs, towers and handhelds weigh alike: slanted keyboards and gappy shapes
+    are not left small, nor full-face handhelds big."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1, view=model_view(sid)).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def dilate(mask, r):
+    """[mask] grown by a disc of radius [r] buffer px."""
+    if r <= 0:
+        return mask
+    H, W = mask.shape
+    c = np.zeros((H, W + 1), dtype=np.int32)
+    np.cumsum(mask, axis=1, out=c[:, 1:])
+    x = np.arange(W)
+    out = np.zeros_like(mask)
+    rows = {}
+    R = int(math.floor(r))
+    for dy in range(-R, R + 1):
+        hw = int(math.floor(math.sqrt(max(0.0, r * r - dy * dy))))
+        if hw not in rows:
+            rows[hw] = (c[:, np.minimum(x + hw + 1, W)] - c[:, np.maximum(x - hw, 0)]) > 0
+        h = rows[hw]
+        if dy >= 0:
+            out[dy:] |= h[:H - dy]
+        else:
+            out[:H + dy] |= h[-dy:]
+    return out
+
+
+def candy_roles(gb, body, detail, third, selected, keys_dark=True):
+    """{material index: colour}: the model's materials in candy colours. The case (shell, trim, and
+    slots or labels as big as a panel) goes by how dark each part is next to the biggest one, so
+    two-tone cases stay two-tone; details by role."""
+    rgb = [tuple(int(round(v * 255)) for v in c) for c in gb.rgb_table]
+    roles = [render3d.ROLES[r] for r in gb.role_table]
+    count = np.bincount(gb.mat[gb.cov], minlength=len(rgb))
+    big = count > 0.08 * count.sum()
+
+    def case(i):
+        return roles[i] in ("shell", "shell2", "trim") or (roles[i] in ("hole", "label") and big[i] and lum(rgb[i]) < 0.5)
+    parts = [i for i in range(len(rgb)) if case(i)]
+    ref = lum(rgb[max(parts, key=lambda i: count[i])]) if parts else 0.6
+    deep = lerp(body, INK, 0.3) if not selected else pale(detail, 0.45)
+    light = pale(body, 0.55) if not selected else WHITE
+    out = {}
+    for i, (r, c) in enumerate(zip(roles, rgb)):
+        y = lum(c)
+        sat = (max(c) - min(c)) / 255.0
+        if case(i):
+            if abs(y - ref) < 0.12:
+                col = body
+            elif y < ref:
+                col = SLATE if y < 0.25 and ref - y > 0.35 else deep
+            else:
+                col = light
+        elif r == "screen":
+            col = detail
+        elif r == "button":  # (dark keys of computers light, to read as keys on the dark keyboard)
+            col = third if sat > 0.25 else (INK if y < 0.3 and keys_dark else WHITE)
+        elif r == "accent":
+            col = third
+        elif r == "hole":
+            col = INK
+        elif r == "light":
+            col = YELLOW if body in (RED, PINK) else RED
+        elif r == "metal":
+            col = (222, 226, 238)
+        elif r == "label":
+            col = PAPER if y > 0.5 else deep
+        elif r == "wood":
+            col = ORANGE if body != ORANGE else lerp(ORANGE, INK, 0.25)
+        else:
+            col = body
+        out[i] = col
+    return out
+
+
+def candy_edges(gb, cid, crease=40.0, step=0.15):
+    """render3d.edges by candy colour: parts that took the same colour (wood grain, shades of
+    grey plastic) draw no line between them."""
+    cov, n, plane = gb.cov, gb.normal, gb.plane
+    sil, inner = np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        sil[a] |= ca & ~cb
+        sil[b] |= cb & ~ca
+        dot = (n[a] * n[b]).sum(-1)
+        inner[a] |= ca & cb & ((cid[a] != cid[b]) | (dot < cc) | ((dot > 0.9986) & (np.abs(plane[a] - plane[b]) > step)))
+    return sil, inner
+
+
+def candy_model(sid, body, detail, third, selected, cx, cy, line=3.5, inner=1.7, drop=3.0,
+                shade=(0.0, 0.14, 0.28), busy=0.4):
+    """[sid]'s model as a sticker (120x130 layer, centred at (cx, cy)): flat candy colours in
+    bands by which way each face turns, inner edges and a chunky outline in ink, a hard shadow.
+    Inner lines fade where they crowd (keys, vents), so those read as a darker tone."""
+    w, h = model_size(sid)
+    pad = int(math.ceil(line + drop + 1))
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, flat=True, view=model_view(sid), pad=pad)
+    ss, cov = gb.ss, gb.cov
+    table = candy_roles(gb, body, detail, third, selected, handheld(sid))
+    colours = sorted(set(table.values()))
+    pal = np.array([table[i] for i in range(len(table))], dtype=np.float64) / 255.0
+    cid = np.array([colours.index(table[i]) for i in range(len(table))])[np.maximum(gb.mat, 0)]
+    col = pal[np.maximum(gb.mat, 0)]
+    n = gb.normal
+    nx, ny, nz = n @ gb.right, n @ gb.up, n @ gb.d
+    band = np.where((ny > 0.5) | (nz > 0.92), 0, np.where(nx <= 0.15, 1, 2))
+    t = np.array(shade)[band][..., None]
+    ink = np.array(INK) / 255.0
+    col = col * (1 - t) + ink * t
+    sil, inner_e = candy_edges(gb, cid)
+    lines = (render3d.grow(inner_e, ss * inner / 2) & cov).astype(np.float64)
+    crowd = np.asarray(Image.fromarray((lines * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(ss * 1.6)))
+    lines *= np.clip((busy * 255 / np.maximum(crowd, 1)) ** 2, 0.2, 1.0)
+    lines = np.maximum(lines, render3d.grow(sil, ss * 0.5) & cov)
+    col = col * (1 - lines[..., None]) + ink * lines[..., None]
+    scr = cov & (gb.role == ROLE["screen"])
+    if scr.sum() > 150 * ss * ss:  # a shine across the screen's top left corner, like the stickers'
+        inset = ~dilate(~scr, ss * 2.0)
+        ys, xs = np.nonzero(inset)
+        if len(ys):
+            u = (np.arange(gb.W)[None, :] + np.arange(gb.H)[:, None] - (xs + ys).min()) / ss
+            u0 = 2 + ((xs + ys).max() - (xs + ys).min()) / ss * 0.06
+            shine = inset & (((u > u0) & (u < u0 + 3)) | ((u > u0 + 5) & (u < u0 + 6.4)))
+            col[shine] = col[shine] * 0.3 + 0.7
+    outer = dilate(cov, ss * line)
+    d = int(round(ss * drop))
+    shadow = np.zeros_like(outer)
+    shadow[d:, d:] = outer[:-d, :-d]
+    a = outer | shadow
+    col[a & ~cov] = ink
+    pic = render3d.down(gb, col, a.astype(np.float64))
+    return render3d.place(pic, cx, cy)
 
 
 class Theme(Style):
@@ -707,8 +883,13 @@ class Theme(Style):
         return self._scales[sid]
 
     def icon_picture(self, sid, selected, cy):
-        draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         body, detail = self.icon_colors(sid)
+        if sid != "search" and models.has(sid):
+            third = THIRD[body]
+            if selected:
+                body, detail = WHITE, body
+            return candy_model(sid, body, detail, third, selected, 58.5, cy)
+        draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         if selected:
             body, detail = WHITE, body
         k = 1.3

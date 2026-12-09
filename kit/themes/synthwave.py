@@ -3,9 +3,13 @@ import math
 import random
 import struct
 import wave
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, SS, TILES, Pen, S, Style, canvas, circle, finish, g_folder, g_star, line, poly, rgba, rrect
 
 NIGHT = (8, 2, 24)
@@ -237,6 +241,75 @@ def _sun(w, h, cx, cy, r, bottom, n=5, gaps=None):
     _sun_disc(d, cx, cy, r, _sun_gaps(cy - r, bottom, n) if gaps is None else gaps)
     d.rectangle([0, S(bottom), S(w), S(h)], fill=0)
     return m.resize((w, h), Image.LANCZOS)
+
+
+# ---- system pictures: the 3D models bent in neon tubes ------------------------------------
+# The model's outline is one tube; its inner edges are thinner tubes, and where they crowd
+# (keyboards, vents, ribs) they thin to dim unlit lines on the glass, so keys still show; screens
+# are tinted glass.
+
+PIC_BOX, PIC_AREA = (100, 88), 6400   # (room left round the picture for its glow)
+TUBE_W, INNER_W = 2.8, 1.8            # outline and inner tubes, px
+THIN_W, THIN_A = 0.8, 0.6             # crowded inner edges: thin unlit lines (px, alpha)
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box=PIC_BOX, area=PIC_AREA):
+    """The picture's size: fitted into [box], held to about [area] px of picture (between its
+    bounding box and what it covers, so slanted and gappy ones are not left small)."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def model_edges(gb, crease=55.0, step=0.5, dl=0.14):
+    """The silhouette and the inner edges worth a tube: role and clear tone changes, sharp
+    creases and big steps between parallel faces (a neon sign bends few tubes)."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    lum = (gb.rgb_table @ np.array([0.299, 0.587, 0.114]))[np.maximum(gb.mat, 0)]
+    sil, inner = np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        sil[a] |= ca & ~cb
+        sil[b] |= cb & ~ca
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((role[a] != role[b]) | (np.abs(lum[a] - lum[b]) > dl) | (dot < cc)
+                       | ((dot > 0.99999) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+    return sil, inner
+
+
+@lru_cache(maxsize=None)
+def model_masks(sid, cy):
+    """[sid]'s model (flat view) centred at (60, cy) as supersampled 120 x 130 L masks: the tubes
+    (crowded inner ones thinned to dim lines), the glass it covers, its screens, and the inner
+    tubes that stand alone (they glow; crowded ones would flood the glass)."""
+    w, h = model_size(sid)
+    pad = 3
+    # (the masks are kept, so the buffer stays out of render3d's shared cache)
+    gb = render3d.gbuffer.__wrapped__(sid, w + 2 * pad, h + 2 * pad, flat=True, ss=SS, pad=pad)
+    cov = gb.cov
+    sil, inner = model_edges(gb)
+    outer = render3d.grow(sil, SS * TUBE_W / 2) & cov
+    inn = (render3d.grow(inner, SS * INNER_W / 2) & cov & ~outer).astype(np.float64)
+    thn = (render3d.grow(inner, SS * THIN_W / 2) & cov & ~outer).astype(np.float64)
+    dens = np.asarray(Image.fromarray((inn * 255).astype(np.uint8)).filter(ImageFilter.BoxBlur(SS * 3.5)),
+                      dtype=np.float64) / 255
+    one = INNER_W / 7.25          # what one tube alone covers of the box
+    crowd = np.clip((dens - 1.4 * one) / (1.2 * one), 0, 1)
+    screen = (gb.role == render3d.ROLE_ID["screen"]) & cov & ~outer
+    ox, oy = int(round(60 - gb.w / 2)) * SS, int(round(cy - gb.h / 2)) * SS
+
+    def put(a):
+        m = np.zeros((130 * SS, 120 * SS), dtype=np.uint8)
+        m[oy:oy + gb.H, ox:ox + gb.W] = np.clip(np.round(a * 255), 0, 255).astype(np.uint8)
+        return Image.fromarray(m)
+    tubes = np.maximum(outer, np.maximum(inn * (1 - crowd), thn * crowd * THIN_A))
+    return (put(tubes), put(cov.astype(np.float64)), put(screen.astype(np.float64)), put(inn * (1 - crowd)))
 
 
 class Theme(Style):
@@ -588,8 +661,45 @@ class Theme(Style):
         core = _erode(thick, int(2.5 * SS))
         return ImageChops.subtract(tube_ss, core), core.resize((120, 130), Image.LANCZOS)
 
+    def _lit(self, tube_ss, inside, outside, soft, selected, near=True, glow=None):
+        """Tubes [tube_ss] (supersampled L) lit over glass: [outside] glows in rings, [inside] gets
+        one flat tint instead, where overlapping glows would otherwise break into blotches ([near]:
+        and a ring along its tubes); [glow] (1x L) glows on the glass, [soft] is tinted glass."""
+        tube = tube_ss.resize((120, 130), Image.LANCZOS)
+        c, steps = (CYAN, self.HALO_S) if selected else (PINK, self.HALO_N)
+        spread = _halo(tube, ((1.6, 1.6), (4.5, 1.6)))
+        out = _clear(120, 130)
+        out.paste(rgba(c, 44 if selected else 30), (0, 0), inside)
+        for t, lv, col in steps[::-1]:
+            out.paste(rgba(col, lv), (0, 0), ImageChops.multiply(spread.point(lambda v: 255 if v >= t else 0), outside))
+        if near:
+            near = ImageChops.multiply(spread.point(lambda v: 255 if v >= steps[0][0] else 0), inside)
+            out.paste(rgba(steps[1][2], steps[1][1]), (0, 0), near)
+        if selected:
+            out = _over(out, _paint(soft, MAGENTA, 0.5))
+        else:
+            out = _over(out, _paint(soft, VIOLET, 0.55))
+        if glow is not None:
+            out = _over(out, _paint(glow, c, 1.4))
+        return _over(out, _neon(tube_ss, c, 0.8 if selected else 0.55, ()))
+
     def icon_picture(self, sid, selected, cy):
-        """Neon tubes for the strokes, tinted glass for the drawing's soft fills."""
+        if sid != "search" and models.has(sid):
+            return self.model_picture(sid, selected, cy)
+        return self.glyph_picture(sid, selected, cy)
+
+    def model_picture(self, sid, selected, cy):
+        """The model in tubes: its outline and inner edges, the glass it covers tinted, the
+        screens' glass deeper, the lone inner tubes glowing on it."""
+        tube_ss, cov_ss, screen_ss, lone_ss = model_masks(sid, cy)
+        inside = cov_ss.resize((120, 130), Image.BOX).point(lambda v: 255 if v >= 128 else 0)
+        glow = ImageChops.multiply(_blur(lone_ss.resize((120, 130), Image.LANCZOS), 1.3), inside)
+        return self._lit(tube_ss, inside, ImageChops.invert(inside), screen_ss.resize((120, 130), Image.BOX),
+                         selected, near=False, glow=glow)
+
+    def glyph_picture(self, sid, selected, cy):
+        """The line art (search, and any system without a model): neon tubes for the strokes,
+        tinted glass for the drawing's soft fills."""
         k = self.ICON_K
         im = canvas(120, 130)
         draw = GLYPHS.get(sid) or GLYPHS["fallback"]
@@ -599,26 +709,12 @@ class Theme(Style):
         tube_ss, glass = self._hollow(a.point(lambda v: 255 if v > 160 else 0))
         if glass is not None:
             soft = ImageChops.lighter(soft, glass)
-        tube = tube_ss.resize((120, 130), Image.LANCZOS)
-        # outside (reached from the corner) glows in rings; enclosed areas get one flat tint instead,
-        # where overlapping glows would otherwise break into blotches
-        flood = tube.point(lambda v: 255 if v > 128 else 0)
+        # outside is what the corner reaches; inside, what the tubes enclose
+        flood = tube_ss.resize((120, 130), Image.LANCZOS).point(lambda v: 255 if v > 128 else 0)
         ImageDraw.floodfill(flood, (0, 0), 128)
         outside = flood.point(lambda v: 255 if v == 128 else 0)
         inside = flood.point(lambda v: 255 if v == 0 else 0)
-        c, steps = (CYAN, self.HALO_S) if selected else (PINK, self.HALO_N)
-        spread = _halo(tube, ((1.6, 1.6), (4.5, 1.6)))
-        out = _clear(120, 130)
-        out.paste(rgba(c, 44 if selected else 30), (0, 0), inside)
-        for t, lv, col in steps[::-1]:
-            out.paste(rgba(col, lv), (0, 0), ImageChops.multiply(spread.point(lambda v: 255 if v >= t else 0), outside))
-        near = ImageChops.multiply(spread.point(lambda v: 255 if v >= steps[0][0] else 0), inside)
-        out.paste(rgba(steps[1][2], steps[1][1]), (0, 0), near)
-        if selected:
-            out = _over(out, _paint(soft, MAGENTA, 0.5))
-        else:
-            out = _over(out, _paint(soft, VIOLET, 0.55))
-        return _over(out, _neon(tube_ss, c, 0.8 if selected else 0.55, ()))
+        return self._lit(tube_ss, inside, outside, soft, selected)
 
     def system_icon(self, sid, selected):
         # MainUI writes each system's name next to its icon, so the picture goes without a badge

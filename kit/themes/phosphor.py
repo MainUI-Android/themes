@@ -1,9 +1,13 @@
 """Phosphor: an amber CRT terminal. Scanlines and bloom, double-line box frames, reverse-video selection."""
 import math
 import random
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, SS, TILES, Pen, S, Style, canvas, finish, hexc, line, poly, rgba
 
 VOID = (9, 6, 2)
@@ -147,6 +151,137 @@ def _lit(w, h, box):
     im = canvas(w, h)
     _fill(ImageDraw.Draw(im), box, rgba(AMBER))
     return _scan(finish(im), 0.86)
+
+
+# ---- system models -----------------------------------------------------------------------
+
+@lru_cache(maxsize=None)
+def _handheld(sid):
+    """Thin, with a screen on its face: drawn from the front."""
+    m = models.load(sid)
+    used = np.array(m.verts)[sorted({i for t in m.tris for i in t[:3]})]
+    ext = used.max(0) - used.min(0)
+    if ext[2] > 0.5 * min(ext[0], ext[1]):
+        return False
+    gb = render3d.gbuffer(sid, 60, 60, flat=True, ss=1, view=(0.0, 0.0))
+    return bool((gb.role == render3d.ROLE_ID["screen"]).sum() > 0.05 * gb.cov.sum())
+
+
+def _aspect(sid, view):
+    ys, xs = np.nonzero(render3d.gbuffer(sid, 80, 80, flat=True, ss=1, view=view).cov)
+    return (np.ptp(xs) + 1) / (np.ptp(ys) + 1)
+
+
+@lru_cache(maxsize=None)
+def _model_view(sid):
+    """Handhelds from the front; anything else turned a little less than its 3D view and seen
+    from at least as high as its flat one, so every box is a vector drawing at one angle. A
+    slab that would show only a strip is looked down on until its top shows; an upright one (a
+    gun, a sign) that only gets wider from above keeps the lowest view."""
+    m = models.meta(sid)
+    if _handheld(sid):
+        return m["flat"]
+    yaw, pitch = m["view"][0] * 0.55, max(m["view"][1], m["flat"][1])
+    seen = []
+    for p in (pitch, 40.0, 55.0):
+        if p >= pitch:
+            seen.append((_aspect(sid, (yaw, p)), p))
+            if seen[-1][0] <= 2.05:
+                return yaw, p
+    return yaw, min(seen)[1]
+
+
+@lru_cache(maxsize=None)
+def _model_fit(sid, max_w=104, max_h=92, area=7400):
+    """The w x h [sid]'s picture is fitted into: as big as fits, but no bigger in area than
+    [area], so slabs, towers and handhelds weigh alike."""
+    aspect = _aspect(sid, _model_view(sid))
+    w, h = math.sqrt(area * aspect), math.sqrt(area / aspect)
+    k = min(1.0, max_w / w, max_h / h)
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+@lru_cache(maxsize=None)
+def _model_masks(sid, cy, line=3.4, inner=1.7, busy=0.5):
+    """[sid]'s model as two 120 x 130 L masks centred at (60, cy): the vector lines (outline
+    [line] px, inner edges [inner] px, fainter where they crowd so keyboards and vents read as
+    a tone) and the dim phosphor of its faces: brightest on top, darkest on the sides, screens lit."""
+    w, h = _model_fit(sid)
+    pad = 2  # the outline is found next to empty pixels: keep some around the model
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, flat=True, view=_model_view(sid), pad=pad)
+    ss, cov = gb.ss, gb.cov
+    sil, inner_e = render3d.edges(gb)
+    outer = render3d.grow(sil, ss * line / 2) & cov
+    inl = (render3d.grow(inner_e, ss * inner / 2) & cov & ~outer).astype(np.float64)
+    crowd = np.asarray(Image.fromarray((inl * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(ss * 1.6)))
+    inl *= np.clip((busy * 255 / np.maximum(crowd, 1)) ** 2, 0.45, 1.0)
+    lines = np.maximum(outer, inl)
+    n = gb.normal
+    faces = np.where(n @ gb.up > 0.45, 0.22, np.where(np.abs(n @ gb.right) > 0.45, 0.08, 0.15))
+    screen = (gb.role == render3d.ROLE_ID["screen"]) & ~render3d.grow(sil, ss * 2)
+    faces = np.where(screen, 0.42, faces) * cov
+    one = np.ones(cov.shape + (3,))
+
+    def mask(a):
+        return render3d.place(render3d.down(gb, one, a), 60, cy).split()[3]
+    return mask(lines), mask(faces)
+
+
+def _octree_safe(im, n, iters=8):
+    """[im] in at most [n] - 1 RGBA colours (k-means on premultiplied colour), each alone in its
+    cell of the kit's octree quantizer (red, blue and alpha in steps of 32, green in 16): it then
+    keeps them as they are, where it would average a cell and band the bloom into flat rings.
+    A colour whose cell is taken moves to a free one next to it, or merges."""
+    a = np.asarray(im.convert("RGBA"), dtype=np.float64).reshape(-1, 4)
+    vis = a[:, 3] >= 1
+    X = np.concatenate([a[vis, :3] * a[vis, 3:] / 255, a[vis, 3:]], 1)
+    if not len(X):
+        return _clear(*im.size)
+
+    def nearest(P, C):  # plain differences, no BLAS: the same labels on every machine
+        return ((P[:, None, :] - C[None, :, :]) ** 2).sum(2).argmin(1)
+    rng = np.random.default_rng(1)
+    smp = X[rng.choice(len(X), 6000, replace=False)] if len(X) > 6000 else X
+    k = min(n - 1, len(np.unique(smp, axis=0)))
+    C = [smp[rng.integers(len(smp))]]
+    d2 = ((smp - C[0]) ** 2).sum(1)
+    for _ in range(1, k):
+        C.append(smp[rng.choice(len(smp), p=d2 / d2.sum())] if d2.sum() > 0 else smp[rng.integers(len(smp))])
+        d2 = np.minimum(d2, ((smp - C[-1]) ** 2).sum(1))
+    C = np.array(C)
+    for _ in range(iters):
+        lab = nearest(smp, C)
+        cnt = np.bincount(lab, minlength=k)
+        for c in range(4):
+            C[:, c] = np.where(cnt > 0, np.bincount(lab, weights=smp[:, c], minlength=k) / np.maximum(cnt, 1), C[:, c])
+    cnt = np.bincount(nearest(smp, C), minlength=k)
+    taken, pal = {(0, 0, 0, 0)}, []
+    for i in np.argsort(-cnt, kind="stable"):
+        if not cnt[i]:
+            continue
+        al = max(1, int(round(C[i, 3])))
+        rgb = np.clip(np.round(C[i, :3] * 255 / al), 0, 255).astype(int)
+        for dr, dg, db in ((0, 0, 0), (0, -16, 0), (0, 16, 0), (-32, 0, 0), (32, 0, 0), (0, 0, -32), (0, 0, 32),
+                           (0, -32, 0), (0, 32, 0)):
+            c = tuple(int(np.clip(v + dv, 0, 255)) for v, dv in zip(rgb, (dr, dg, db))) + (al,)
+            cell = (c[0] >> 5, c[1] >> 4, c[2] >> 5, c[3] >> 5)
+            if cell not in taken and math.hypot(c[0] - rgb[0], c[1] - rgb[1], c[2] - rgb[2]) * al / 255 <= 3.0:
+                taken.add(cell)
+                pal.append(c)
+                break
+    P = np.array([(0, 0, 0, 0)] + pal, dtype=np.float64)
+    d2 = ((X[:, None, :] - np.concatenate([P[:, :3] * P[:, 3:] / 255, P[:, 3:]], 1)[None, :, :]) ** 2).sum(2)
+    two = np.argsort(d2, axis=1, kind="stable")[:, :2]
+    near = np.sqrt(np.take_along_axis(d2, two, 1))
+    # the faint end of the bloom: an ordered dither between the two nearest colours, so it fades
+    # out without rings
+    bayer = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]) + 0.5) / 16
+    t = np.tile(bayer, (im.height // 4 + 1, im.width // 4 + 1))[:im.height, :im.width].reshape(-1)[vis]
+    faint = np.clip((32 - X[:, 3]) / 16, 0, 1)
+    pick = np.where(t < faint * near[:, 0] / np.maximum(near.sum(1), 1e-9), two[:, 1], two[:, 0])
+    out = np.zeros(a.shape, dtype=np.uint8)
+    out[vis] = P.astype(np.uint8)[pick]
+    return Image.fromarray(out.reshape(im.height, im.width, 4), "RGBA")
 
 
 class Theme(Style):
@@ -444,17 +579,25 @@ class Theme(Style):
 
     # ---- system and app icons -----------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
-        im = canvas(120, 130)
-        draw = GLYPHS.get(sid) or GLYPHS["fallback"]
-        draw(Pen(ImageDraw.Draw(im), 60, cy, rgba(INK if selected else AMBER), SS, w=3.4))
-        out = finish(im)
-        return out if selected else _phosphor(out, 0.75)
+        if sid != "search" and models.has(sid):
+            lines, faces = _model_masks(sid, cy)
+            if selected:  # reverse video: ink lines, the faces a shade darker
+                return _paint(ImageChops.lighter(lines, faces), INK)
+            lit = _over(_paint(faces, AMBER), _phosphor(_paint(lines, AMBER), 0.9))
+        else:
+            im = canvas(120, 130)
+            draw = GLYPHS.get(sid) or GLYPHS["fallback"]
+            draw(Pen(ImageDraw.Draw(im), 60, cy, rgba(INK if selected else AMBER), SS, w=3.4))
+            if selected:
+                return finish(im)
+            lit = _phosphor(finish(im), 0.75)
+        return _scan(lit, 0.82)
 
     def badge(self, label, selected):
         return _clear(120, 130)  # MainUI writes every system's name under its icon
 
     def system_icon(self, sid, selected):
-        return self.icon_picture(sid, selected, 62)
+        return _octree_safe(self.icon_picture(sid, selected, 62), self.icon_quant)
 
     def app_icon(self, key):
         n = 96

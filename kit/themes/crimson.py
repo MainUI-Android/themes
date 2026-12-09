@@ -1,11 +1,15 @@
 """Crimson: punchy flat dark. Charcoal, a solid crimson header bar, flat tiles with a darker foot
-band, bright glowing colour discs with white pictures and heavy italic type."""
+band, bright glowing colour discs with white pictures and heavy italic type; the systems are lit
+full-colour 3D models with a crimson rim light."""
 import math
 import struct
 import wave
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, BADGES, GLYPHS, SS, Pen, S, Style, finish, hexa, hexc, lerp, rgba, system_ids
 
 # ---- palette ------------------------------------------------------------------------------
@@ -299,6 +303,89 @@ def _fit(sid):
     return _FIT[sid]
 
 
+# ---- system pictures from the 3D models (kit/models): full colour, lit, with a crimson rim -----
+
+_REF = 160
+_SHAPE = {}
+
+
+def _shape(sid):
+    """(w, h, reach) of the model's picture with its larger side _REF px; reach is the farthest
+    it gets from its centre."""
+    if sid not in _SHAPE:
+        ys, xs = np.nonzero(render3d.gbuffer(sid, _REF, _REF, ss=1).cov)
+        reach = float(np.hypot(xs + 0.5 - _REF / 2, ys + 0.5 - _REF / 2).max())
+        _SHAPE[sid] = (int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1), reach)
+    return _SHAPE[sid]
+
+
+def _cam(gb, v):
+    w = v[0] * gb.right + v[1] * gb.up + v[2] * gb.d
+    return w / np.linalg.norm(w)
+
+
+RIM = (0.95, 0.3, -0.35)   # the crimson light, in the camera's frame: from the right, above, behind
+LIFT_TO = np.array((104, 108, 124)) / 255.0   # what black plastic is lifted toward: a cool slate
+
+
+def _lift(role, rgb):
+    """Dark plastics lifted toward slate grey, so black consoles still read on the charcoal cards
+    and the dark disc (holes less, so they stay openings)."""
+    c = np.array(rgb, dtype=np.float64) / 255.0
+    y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+    sat = (c.max() - c.min()) / max(c.max(), 1e-6)
+    f = 0.62 * (1 - y) ** 1.6 * (1 - 0.7 * sat) * (0.5 if role == "hole" else 1.0)
+    return tuple((c * (1 - f) + LIFT_TO * f) * 255)
+
+
+def _lit(gb, rim=0.32):
+    """The model lit in full colour at the buffer's size (SS-size when gb.ss == SS), RGBA; dark
+    plastic is lifted (_lift) so it still reads on the dark cards."""
+    base = render3d.colours(gb, _lift)
+    n = gb.normal
+    lk, lf = render3d.light_dirs(gb)
+    lum = 0.5 * (0.75 + 0.25 * (n[..., 1] * 0.5 + 0.5)) + 0.6 * np.clip(n @ lk, 0, 1) + 0.14 * np.clip(n @ lf, 0, 1)
+    col = base * lum[..., None]
+    hv = lk + gb.d
+    sp = np.clip(n @ (hv / np.linalg.norm(hv)), 0, 1) ** 24
+    shiny = np.isin(gb.role, [render3d.ROLE_ID["screen"], render3d.ROLE_ID["metal"]])
+    col = col + (0.2 * sp * np.where(shiny, 2.2, 0.6))[..., None]
+    r = np.clip(n @ _cam(gb, RIM), 0, 1) ** 2 * rim
+    col = np.clip(col + r[..., None] * (np.array(CRIMSON_HI) / 255.0), 0, 1)
+    _, inner = render3d.edges(gb)
+    col = np.where(render3d.grow(inner, gb.ss * 0.35)[..., None], col * 0.86, col)
+    a = gb.cov.astype(np.float64)
+    return Image.fromarray(np.dstack([col * 255, a * 255]).round().astype(np.uint8), "RGBA")
+
+
+def model_picture(sid, w, h, cx, cy, reach, maxw, maxh, disc=0.0):
+    """SS-size RGBA: system [sid]'s model lit, centred at (cx, cy), at most [reach] px from it and
+    [maxw] x [maxh], with a crimson rim over a soft shadow and a faint crimson glow; [disc] > 0:
+    on a dark disc of that radius in a white ring instead of the glow (the focused cell). The
+    disc is flat: a gradient or glow on it bands at icon_quant colours."""
+    mw, mh, mr = _shape(sid)
+    n = int(round(_REF * min(reach / mr, maxw / mw, maxh / mh)))
+    pic = _lit(render3d.gbuffer(sid, n, n, ss=SS))
+    out = clear(w, h)
+    if disc:
+        dm = blank(w, h)
+        Shape(dm).ci(cx, cy, disc)
+        ring = blank(w, h)
+        Shape(ring).ci(cx, cy, disc + 2.5)
+        out = layer(out, (0, 0, 0), blur(shift(dm, 0, 2), 3), 0.4)
+        out = layer(out, WHITE, ring)
+        out = layer(out, CHAR, dm)
+    m = clear(w, h)
+    m.alpha_composite(pic, (int(round(S(cx) - pic.width / 2)), int(round(S(cy) - pic.height / 2))))
+    ma = m.getchannel("A")
+    if not disc:
+        out = layer(out, CRIMSON, ImageChops.multiply(blur(shift(ma, 1.5, -1.0), 7), edge_fade(w, h, 3)), 0.3)
+    out = layer(out, (0, 0, 0), blur(shift(ma, 0, 2.2), 2.2), 0.55)
+    out = Image.alpha_composite(out, m)
+    edge = ImageChops.multiply(ImageChops.subtract(ma, shift(ma, -1.1, 0.9)), ma)
+    return layer(out, CRIMSON_HI, blur(edge, 0.3), 0.9)
+
+
 class Theme(Style):
     name = "Crimson"
     author = "MainUI"
@@ -320,7 +407,7 @@ class Theme(Style):
     font_license = "OFL-Barlow.txt"
     title_size, hint_size, list_size, grid1x4, grid3x4, battery_size = 28, 27, 24, 24, 17, 18
 
-    icon_quant = 64
+    icon_quant = 128
     sel_icons = True    # focused: the disc in a white ring, as on the main menu
 
     # ---- big pictures ---------------------------------------------------------------------
@@ -544,6 +631,10 @@ class Theme(Style):
         return SYS_DISC[Theme._order.get(sid, len(sid)) % len(SYS_DISC)]
 
     def icon_picture(self, sid, selected, cy):
+        if sid != "search" and models.has(sid):
+            # on the focused disc the picture keeps clear of its ring
+            return model_picture(sid, 120, 130, 60, cy, 45 if selected else 49, 102, 84 if cy < 60 else 96,
+                                 50 if selected else 0)
         r = 48
         gx, gy, reach = _fit(sid)
         zoom = min(0.9, (r - 7) / reach)

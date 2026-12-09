@@ -1,6 +1,7 @@
 """Frost: a frozen window pane. Frost ferns creep in from the corners of pale ice, panels are
 frosted glass cut like crystal, icicles hang from the title bar; every menu picture is a cut
-ice gem of its own cold hue, and the focused card turns to clear blue ice catching the light."""
+ice gem of its own cold hue, every system its console carved in ice, and the focused card turns to
+clear blue ice catching the light."""
 import math
 import random
 import struct
@@ -9,6 +10,8 @@ import wave
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, BADGES, GLYPHS, SS, TILES, Pen, S, Style, canvas, finish, g_folder, hexc, rgba
 
 NAVY = (16, 38, 72)
@@ -263,6 +266,114 @@ def fern(d, rnd, x, y, ang, length, width, depth, col):
         for s in ((-1, 1) if depth > 1 else (side,)):
             fern(d, rnd, px, py, heading + s * math.radians(rnd.uniform(52, 64)), sub, width * 0.6, depth - 1, col)
         side = -side
+
+
+# ---- ice sculptures of the system models ------------------------------------------------------
+
+def model_box(sid, max_w=110, max_h=90, area=5300):
+    """The w x h [sid]'s model is fitted into: as wide or tall as fits, but no bigger in area
+    than [area] (the box's area times the square root of how much of it the model covers), so
+    slabs, towers, handhelds and open shapes (a sword, a gun) weigh alike."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    aspect = bw / bh
+    w = min(max_w, max_h * aspect)
+    k = min(1.0, math.sqrt(area / (w * w / aspect * math.sqrt(cov.sum() / (bw * bh)))))
+    return max(8, int(round(w * k))), max(8, int(round(w * k / aspect)))
+
+
+def ice_ramp(hue):
+    """Ice from deep [hue] to frosted blue-white: [(t, colour)]."""
+    body = mix(hue, ICE, 0.55)
+    return [(0.0, mix(shade(hue, 0.38), NAVY, 0.45)), (0.4, shade(hue, 0.9)), (0.72, mix(body, WHITE, 0.45)),
+            (1.0, mix(body, WHITE, 0.8))]
+
+
+def _ramp_at(stops, t):
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+        if t <= b:
+            return mix(ca, cb, max(0.0, (t - a) / (b - a)))
+    return stops[-1][1]
+
+
+def ice_colours(hue):
+    """A render3d `colors` function: each part turned to ice by its brightness, dark plastic
+    kept deeper than light, coloured parts the [hue] itself, screens and holes deep."""
+    stops = ice_ramp(hue)
+
+    def f(role, rgb):
+        y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+        s = (max(rgb) - min(rgb)) / 255.0
+        if role == "screen":
+            t = 0.1 + 0.2 * y
+        elif role == "hole":
+            t = 0.06 + 0.2 * y
+        elif role == "light":
+            t = 1.0
+        elif s > 0.25:
+            t = 0.34 + 0.3 * y
+        else:
+            t = 0.36 + 0.64 * y
+        return _ramp_at(stops, t)
+    return f
+
+
+def _hue_angle(r, g, b):
+    return np.degrees(np.arctan2(math.sqrt(3) * (g - b), 2 * r - g - b)) % 360
+
+
+def model_hue(sid):
+    """The gem hue nearest the model's own colouring when that is a cold one, else one of
+    the blues picked by its name."""
+    gb = render3d.gbuffer(sid, 64, 64)
+    rgb = gb.rgb_table[np.maximum(gb.mat, 0)][gb.cov]
+    role = gb.role[gb.cov]
+    chroma = rgb.max(1) - rgb.min(1)
+    wt = np.where((chroma > 0.1) & ~np.isin(role, [render3d.ROLE_ID[r] for r in ("screen", "hole", "light")]), chroma, 0)
+    if wt.mean() > 0.03:
+        ang = np.radians(_hue_angle(rgb[:, 0], rgb[:, 1], rgb[:, 2]))
+        deg = math.degrees(math.atan2((wt * np.sin(ang)).sum(), (wt * np.cos(ang)).sum())) % 360
+        if 145 <= deg <= 300:
+            return min((CERULEAN, VIOLET, TEAL, INDIGO, MINT, LILAC), key=lambda c: abs(_hue_angle(*c) - deg))
+    blues = [CERULEAN, TEAL, STEEL, CERULEAN, INDIGO]
+    return blues[sum(ord(c) * (i + 1) for i, c in enumerate(sid)) % len(blues)]
+
+
+def ice_model(sid, cy, hue):
+    """[sid]'s model carved in ice: facets lit from the upper left like the gems, glints
+    where they catch the light, deeper towards the bottom, streaks of reflection across it,
+    seams cut into it and a deep outline. A 120 x 130 layer centred at (60, cy)."""
+    w, h = model_box(sid)
+    gb = render3d.gbuffer(sid, w, h)
+    ss, cov, n = gb.ss, gb.cov, gb.normal
+    col = render3d.colours(gb, ice_colours(hue))
+    lk, _ = render3d.light_dirs(gb)
+    k = (0.9 + 0.36 * (n @ lk))[..., None]
+    cold = np.array(shade(mix(hue, CERULEAN, 0.5), 0.72)) / 255.0
+    shadow = col + (cold - col) * np.clip((1 - k) * 1.1, 0, 1) - col * (1 - k) * 0.35   # shadows turn blue, as on snow
+    col = np.where(k > 1, col + (1 - col) * (k - 1) * 1.5, shadow)
+    half = lk + gb.d
+    half = half / np.linalg.norm(half)
+    col = col + 0.55 * (np.clip(n @ half, 0, 1) ** 36)[..., None]
+    rim = (1 - np.abs(n @ gb.d)) ** 3
+    col = col + (1 - col) * (0.25 * rim)[..., None]
+    y, x = np.mgrid[0:gb.H, 0:gb.W].astype(np.float64)
+    deep = np.array(mix(shade(hue, 0.38), NAVY, 0.45)) / 255.0
+    depth = np.clip((x / gb.W * 0.35 + y / gb.H) / 1.35, 0, 1)[..., None]
+    col = col * (1 - 0.16 * depth) + deep * 0.16 * depth
+    u = x / gb.W + 0.6 * y / gb.H
+    scr = (gb.role == render3d.ROLE_ID["screen"])[..., None]
+    streak = (((u > 0.5) & (u < 0.66)) | ((u > 0.74) & (u < 0.79)))[..., None]
+    col = np.where(streak, col + (1 - col) * np.where(scr, 0.3, 0.16), col)
+    col = np.clip(col, 0, 1)
+    sil, inner = render3d.edges(gb)
+    seam = (render3d.grow(inner, ss * 0.4) & cov)[..., None]
+    bright = (col @ np.array([0.299, 0.587, 0.114]) > 0.6)[..., None]
+    col = np.where(seam, np.where(bright, col * 0.62 + deep * 0.38, col * 0.5 + 0.5), col)
+    ink = np.array(mix(shade(hue, 0.4), INK, 0.55)) / 255.0
+    col = np.where((render3d.grow(sil, ss * 1.45) & cov)[..., None], ink, col)
+    return render3d.place(render3d.down(gb, col, cov.astype(np.float64)), 60, cy)
 
 
 class Theme(Style):
@@ -740,6 +851,11 @@ class Theme(Style):
     # ---- system and app icons ---------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
         w, h = 120, 130
+        if models.has(sid):
+            pic = ice_model(sid, cy, mix(model_hue(sid), CERULEAN, 0.25))
+            a = pic.getchannel("A")
+            return _over(_empty(w, h), _mask(_solid(w, h, WHITE), _blur(a, 2.5), 0.6),
+                         _shift(_mask(_solid(w, h, (40, 80, 140)), _blur(a, 1.5), 0.28), 0, 1.5), pic)
         im = canvas(w, h)
         pen = Pen(ImageDraw.Draw(im), 60, cy, rgba(INK), SS, w=3.0)
         pen.soft_c = rgba(ICE, 140)

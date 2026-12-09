@@ -1,13 +1,17 @@
 """Chalkboard: a school blackboard. Green slate with eraser smudges, a wooden frame and chalk
 ledge, and everything drawn in dusty white and pastel chalk."""
+import colorsys
 import math
 import random
 import struct
 import wave
 import zlib
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, SS, TILES, Pen, Style, finish, hexc, rgba, system_ids
 
 BOARD = (43, 67, 54)
@@ -322,6 +326,121 @@ def enclosed(walls, w, h):
     ImageDraw.floodfill(pad, (0, 0), 128)
     inside = pad.crop((1, 1, w2 + 1, h2 + 1)).point(lambda v: 255 if v == 0 else 0)
     return inside.filter(ImageFilter.MaxFilter(3)).resize((w * SS, h * SS), Image.BILINEAR)
+
+
+# Model drawings on the yellow card: lines and shading a little lighter than INKD, so their
+# faint edges do not share the transparent colour's palette entry (icon_quant) and veil the cell.
+SLATE = (28, 64, 48)
+SHADE = (64, 76, 58)
+STICKS = (PINK, ORANGE, YELLOW, MINT, BLUE, LILAC)
+STICK_HUE = [colorsys.rgb_to_hsv(*(v / 255 for v in c))[0] for c in STICKS]
+
+
+def stick(rgb):
+    """The pastel chalk nearest a coloured part of the hardware; None for greys and blacks."""
+    hue, sat, val = colorsys.rgb_to_hsv(*(v / 255 for v in rgb))
+    if sat < 0.22 or val < 0.42:
+        return None
+    return min(zip(STICK_HUE, STICKS), key=lambda hc: min(abs(hc[0] - hue), 1 - abs(hc[0] - hue)))[1]
+
+
+def model_box(sid, max_w=114, max_h=112, area=7100):
+    """The w x h a model is drawn in: as big as fits, but held to about [area] px of picture
+    (between its bounding box and what it covers), so slabs, towers and handhelds weigh alike:
+    slanted keyboards and gappy shapes are not left small, nor full-face handhelds big."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    w, h = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    k = min(max_w / w, max_h / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, int(round(w * k))), max(8, int(round(h * k)))
+
+
+def screen_glint(gb, lay, seed):
+    """Two short chalk strokes across the biggest screen, the shorthand for glass (1x L), or None."""
+    scr = gb.role == render3d.ROLE_ID["screen"]
+    if not scr.any():
+        return None
+    mats, counts = np.unique(gb.mat[scr], return_counts=True)
+    m = gb.mat == mats[counts.argmax()]
+    ys, xs = np.nonzero(m)
+    if (xs.max() - xs.min()) < 14 * gb.ss or (ys.max() - ys.min()) < 10 * gb.ss:
+        return None
+    big = lay(m.astype(np.float64)).filter(ImageFilter.MinFilter(2 * gb.ss + 1))
+    x0, y0, x1, y1 = (v / SS for v in big.getbbox())
+    w, h = x1 - x0, y1 - y0
+    im = clear(120, 130)
+    c = Chalk(im, seed)
+    for fx, fy, k in ((0.1, 0.46, 0.3), (0.24, 0.6, 0.165)):
+        x, y = x0 + w * fx, y0 + h * fy
+        c.path([(x, y), (x + h * k, y - h * k)], (255, 255, 255, 255), 1.7, wob=0.1, taper=True)
+    return finish(ImageChops.multiply(im.getchannel("A"), big))
+
+
+def chalk_model(sid, cy, selected):
+    """[sid]'s model drawn in chalk (120 x 130): its edges as wobbly strokes, white on the
+    board or dark slate on the yellow card, over a light rubbing where the light falls and
+    pastel chalk on the hardware's coloured parts."""
+    w, h = model_box(sid)
+    gb = render3d.gbuffer(sid, w, h)
+    ss, cov = gb.ss, gb.cov
+    sil, inner = render3d.edges(gb)
+    outer = render3d.grow(sil, ss * 1.6) & cov
+    inn = render3d.grow(inner, ss * 0.6) & cov
+    # where edges crowd (vents, ribs, keys) they are drawn lighter, as a tone
+    crowd = Image.fromarray((inner * 255).astype(np.uint8)).filter(ImageFilter.BoxBlur(ss * 3))
+    crowd = np.asarray(crowd) / 255.0
+    inner_a = np.clip((0.15 - crowd) / 0.08, 0.4, 0.95)
+    lines_a = np.where(outer, 1.0, np.where(inn, inner_a, 0.0))
+    base = render3d.colours(gb)
+    lum = base @ np.array([0.299, 0.587, 0.114])
+    lk, _ = render3d.light_dirs(gb)
+    lit = 0.3 + 0.7 * np.clip(gb.normal @ lk, 0, 1)
+    hole = gb.role == render3d.ROLE_ID["hole"]
+    val = lum * lit
+    dens = {}
+
+    def add(c, m, d):
+        dens[c] = np.where(m, d, dens.get(c, 0.0))
+
+    for i, rgb in enumerate(gb.rgb_table):
+        m = gb.mat == i
+        if not m.any():
+            continue
+        c = stick(tuple(int(v * 255) for v in rgb))
+        if c is not None:
+            add(CHALK if selected and c == YELLOW else c, m & ~hole, 0.4 + 0.4 * lit)
+        elif selected:  # toned paper: white chalk where it is light, slate where it is dark
+            add(CHALK, m & ~hole, np.clip((val - 0.45) * 1.3, 0, 0.4))
+            add(SHADE, m, np.where(hole, 0.5, np.clip((0.5 - val) * 0.65, 0.04, 0.32)))
+        else:
+            add(CHALK, m & ~hole, 0.08 + 0.72 * val)
+
+    def lay(arr):
+        im = Image.new("L", (S(120), S(130)), 0)
+        im.paste(Image.fromarray(np.clip(arr * 255, 0, 255).astype(np.uint8)), (S(60) - gb.W // 2, S(cy) - gb.H // 2))
+        return im
+
+    seed = seed_of("model", sid)
+
+    def wob(im, k=0, a=0.6):
+        return finish(wobble(im, S(a), S(26), seed + k))
+
+    la = wob(lay(lines_a))
+    sketch = wob(lay(outer * 0.3), 7, 1.0)   # a second, looser pass round the outline
+    la = ImageChops.lighter(la, sketch)
+    out = Image.new("RGBA", (120, 130), (0, 0, 0, 0))
+    gap = la.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(0.4)) if not selected else None
+    for k, (c, d) in enumerate(dens.items()):
+        m = wob(lay(d * cov))
+        if gap is not None:
+            m = ImageChops.subtract(m, gap)
+        out = Image.alpha_composite(out, rub(m, rgba(c), seed + 1 + k, 1.0, 12, -32, 0.04, 0.84))
+    glint = screen_glint(gb, lay, seed)
+    if glint is not None:
+        out = Image.alpha_composite(out, chalky(paint(rgba(CHALK, 200 if selected else 170), glint), seed + 8, 0.15, 0.2))
+    ln = paint(rgba(SLATE if selected else CHALK), la)
+    ln = chalky(ln, seed + 9, 0.1 if selected else 0.2, 0.15 if selected else 0.2)
+    return Image.alpha_composite(out, ln)
 
 
 class Theme(Style):
@@ -709,6 +828,8 @@ class Theme(Style):
         return out
 
     def icon_picture(self, sid, selected, cy):
+        if models.has(sid):
+            return chalk_model(sid, cy, selected)
         draw = GLYPHS.get(sid) or GLYPHS["fallback"]
         x0, y0, x1, y1 = (v / SS for v in self._layers(draw, 60, cy, 1.0)[0].getbbox())
         k = min(1.1, 54 / max(60 - x0, x1 - 60), (cy - 6) / (cy - y0), (124 - cy) / (y1 - cy))

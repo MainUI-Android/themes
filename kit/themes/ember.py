@@ -5,8 +5,11 @@ import struct
 import wave
 from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
+import models
+import render3d
 from theme_kit import APPS, GLYPHS, MENU_TILES as MENU_KEYS, SS, TILES, Pen, Style, canvas, finish, rgba
 
 # ---- palette ------------------------------------------------------------------------------
@@ -30,6 +33,10 @@ GOLD_LINE = [(0.0, (255, 214, 120)), (0.55, (255, 168, 64)), (1.0, (240, 104, 34
 HOT_LINE = [(0.0, WHITE_HOT), (0.6, (255, 236, 160)), (1.0, (255, 196, 84))]
 ICON_MAX_ZOOM = 1.1  # system pictures drawn a little larger: the badge is gone
 BAYER4 = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
+# system models: outline and inner edge widths (px), and the most area one may cover (px^2)
+MODEL_OUTLINE, MODEL_INNER, MODEL_AREA = 3.0, 1.3, 8000
+INNER_LINE = [(0.0, (255, 176, 80)), (1.0, (236, 96, 30))]
+INNER_HOT = [(0.0, (255, 230, 150)), (1.0, (255, 150, 50))]
 
 
 # ---- small image helpers ------------------------------------------------------------------
@@ -240,6 +247,83 @@ def text_mask(w, h, s, font, x, cy, spacing=0.0, anchor="l"):
         d.text((xx * SS, cy * SS), ch, font=font, fill=255, anchor="lm")
         xx += cw + spacing
     return im.resize((w, h), Image.LANCZOS)
+
+
+# ---- system models ------------------------------------------------------------------------
+
+def model_box(sid, max_w=114, max_h=110, area=MODEL_AREA):
+    """The w x h a model is fitted into: as wide or tall as fits, but no bigger in area than
+    [area], so slabs, towers and handhelds weigh alike."""
+    cov = render3d.gbuffer(sid, 64, 64).cov
+    ys, xs = np.nonzero(cov)
+    aspect = (xs.max() - xs.min() + 1) / (ys.max() - ys.min() + 1)
+    w = min(max_w, max_h * aspect)
+    k = min(1.0, math.sqrt(area / (w * w / aspect)))
+    return max(8, int(round(w * k))), max(8, int(round(w * k / aspect)))
+
+
+def model_edges(gb, crease=38.0, step=0.06):
+    """render3d.edges, but colours within one role (wood grain, a screen's picture) draw no line."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    sil = np.zeros_like(cov)
+    inner = np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for a, b in (((slice(None), slice(0, -1)), (slice(None), slice(1, None))),
+                 ((slice(0, -1), slice(None)), (slice(1, None), slice(None)))):
+        ca, cb = cov[a], cov[b]
+        s = ca != cb
+        sil[a] |= s & ca
+        sil[b] |= s & cb
+        dot = (n[a] * n[b]).sum(-1)
+        inner[a] |= ca & cb & ((role[a] != role[b]) | (dot < cc) | ((dot > 0.9986) & (np.abs(plane[a] - plane[b]) > step)))
+    return sil, inner
+
+
+def _placed(im, cy):
+    """[im] (L or RGBA) centred at (60, cy) on a clear 120 x 130 layer."""
+    out = Image.new(im.mode, (120, 130), 0)
+    out.paste(im, (int(round(60 - im.width / 2)), int(round(cy - im.height / 2))))
+    return out
+
+
+def model_layers(sid, cy):
+    """[sid]'s model from its 3D view, centred at (60, cy) on 120 x 130 layers: the outline and
+    the inner edges (L masks) and the body (RGBA), dark basalt warmed by the fire below."""
+    w, h = model_box(sid)
+    # a clear pixel all round, so the outline is found where the model reaches the buffer's edge
+    w, h = w + 2, h + 2
+    gb = render3d.gbuffer(sid, w, h, pad=1)
+    ss, cov = gb.ss, gb.cov
+    sil, inner = model_edges(gb)
+    outer = render3d.grow(sil, ss * MODEL_OUTLINE) & cov    # (grow() widens both ways; the inside half stays)
+    inner = render3d.grow(inner, ss * MODEL_INNER / 2) & cov & ~outer
+
+    def down(m):
+        return m.reshape(h, ss, w, ss).mean((1, 3))
+
+    o, i = down(outer), down(inner)
+    # tight rows of lines (vents, grilles) thinned to a hatch instead of a solid plate
+    dens = np.asarray(Image.fromarray((i * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2))) / 255
+    i = i * np.minimum(1.0, 0.42 / np.maximum(dens, 1e-3))
+    o_l, i_l = (Image.fromarray((np.clip(m, 0, 1) * 255).round().astype(np.uint8), "L") for m in (o, i))
+
+    # basalt, lighter for light plastics and faces turned up; the sides glow toward the bottom
+    lum = render3d.colours(gb) @ np.array([0.299, 0.587, 0.114])
+    up = np.clip(gb.normal[..., 1], 0, 1)
+    rows = np.flatnonzero(cov.any(1))
+    t = np.clip((np.arange(gb.H) - rows[0]) / max(1, rows[-1] - rows[0]), 0, 1)[:, None, None]
+    rgb = (np.array((18, 13, 12)) + np.array((44, 30, 24)) * lum[..., None]) / 255 * (1 + 0.8 * up[..., None])
+    heat = 0.8 * (1 - up[..., None]) * t ** 1.3
+    rgb = rgb + (np.array((176, 44, 12)) / 255 - rgb) * heat
+    alpha = np.full(cov.shape, 0.82)
+    role = gb.role
+    screen = role == render3d.ROLE_ID["screen"]
+    lut = np.array(ramp_lut([(0, (110, 20, 8)), (0.6, (180, 44, 12)), (1, (236, 96, 28))]))[:, :3] / 255
+    rgb = np.where(screen[..., None], lut[(np.clip(0.2 + 0.8 * lum, 0, 1) * 255).astype(int)], rgb)
+    alpha[screen] = 0.88
+    rgb[role == render3d.ROLE_ID["hole"]] *= 0.55
+    body = render3d.down(gb, rgb, alpha * cov)
+    return _placed(o_l, cy), _placed(i_l, cy), _placed(body, cy)
 
 
 # ---- the theme ------------------------------------------------------------------------------
@@ -517,9 +601,10 @@ class Theme(Style):
         mark = poly_mask(w, h, chamfer(w / 2 - 12, 233, w / 2 + 12, 235, 1))
         return comp(out, masked(solid(w, h, (200, 90, 44, 120)), mark))
 
-    def _ink(self, mask, focused, y0, y1, r=6, fade=None):
+    def _ink(self, mask, focused, y0, y1, r=6, fade=None, under=None):
         """Glyph lines: gold to orange with a warm glow, or white-hot with a big heat glow.
-        [fade]: a mask the glow is multiplied by (to keep it off a small canvas's edges)."""
+        [fade]: a mask the glow is multiplied by (to keep it off a small canvas's edges);
+        [under]: a layer between the glow and the lines."""
         w, h = mask.size
         if focused:
             col = masked(vramp(w, h, HOT_LINE, y0, y1), mask)
@@ -527,7 +612,8 @@ class Theme(Style):
         else:
             col = masked(vramp(w, h, GOLD_LINE, y0, y1), mask)
             glows = halo(mask, (255, 90, 20), r, 0.75)
-        return comp(masked(glows, fade) if fade else glows, col)
+        glows = masked(glows, fade) if fade else glows
+        return comp(glows, under, col) if under else comp(glows, col)
 
     def tile_glyph(self, key, focused):
         w, h = 156, 278
@@ -723,7 +809,18 @@ class Theme(Style):
         lines = ImageChops.subtract(both, sil.point(lambda v: int(v * soft)), scale=1 - soft)
         return sil, lines
 
+    def _model_picture(self, sid, selected, cy):
+        """The model drawn in the glyphs' fire: a gold outline glowing over a dark body, its inner
+        edges finer and deeper orange."""
+        w, h = 120, 130
+        outline, inner, body = model_layers(sid, cy)
+        icol = masked(vramp(w, h, INNER_HOT if selected else INNER_LINE, cy - 50, cy + 50), inner)
+        lit = comp(body, halo(inner, (255, 110, 30), 1.6, 0.6), icol)
+        return self._ink(outline, selected, cy - 50, cy + 50, fade=edge_fade(w, h, 7), under=lit)
+
     def icon_picture(self, sid, selected, cy):
+        if models.has(sid):
+            return self._model_picture(sid, selected, cy)
         w, h = 120, 130
         sil, lines = self._system_masks(sid, cy)
         fills = masked(vramp(w, h, [(0, (200, 60, 18, 150)), (1, (150, 26, 10, 170))], cy - 50, cy + 50), sil)

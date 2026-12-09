@@ -1,8 +1,12 @@
 """Slate: modern Material-style dark. Tonal surfaces, pill selection and filled-tonal lavender icons."""
 import math
+from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import (APPS, BADGES, GLYPHS, SS, Pen, S, Style, arc, canvas, circle, finish, hexa, hexc, line, poly,
                        rgba, rrect)
 
@@ -348,6 +352,154 @@ def _android(p):
     p.rr(-32, 12, 32, 40, 7, soft=True)
 
 
+# ---- system pictures: solid one-colour silhouettes, details cut out ----------------------------
+ROLE = render3d.ROLE_ID
+PIC_BOX, PIC_AREA = (112, 88), 6800   # under a badge; squarish pictures held to about PIC_AREA px
+OPEN_GLYPHS = {"search"}   # glyphs whose outlines stay open (a lens, not a disc)
+
+
+@lru_cache(maxsize=None)
+def model_view(sid):
+    """The model's flat view; without one, a handheld (thin, a screen on its face) from the front,
+    a tall one from its 3D view and anything else from well above."""
+    if hasattr(models.module(sid), "FLAT"):
+        return models.meta(sid)["flat"]
+    m = models.load(sid)
+    ext = np.ptp(np.array(m.verts)[sorted({i for t in m.tris for i in t[:3]})], axis=0)
+    if ext[2] <= 0.5 * min(ext[0], ext[1]):
+        gb = render3d.gbuffer(sid, 60, 60, flat=True, ss=1, view=(0.0, 0.0))
+        if (gb.role == ROLE["screen"]).sum() > 0.05 * gb.cov.sum():
+            return (0.0, 0.0)
+    if ext[1] > max(ext[0], ext[2]):
+        return models.meta(sid)["view"]
+    return (15.0, 52.0)
+
+
+@lru_cache(maxsize=None)
+def model_size(sid, box, area):
+    """The picture's size: fitted into [box], held to about [area] px of picture (between its
+    bounding box and what it covers, so slanted and gappy ones are not left small)."""
+    cov = render3d.gbuffer(sid, 100, 100, flat=True, ss=1, view=model_view(sid)).cov
+    ys, xs = np.nonzero(cov)
+    w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / math.sqrt(w * h * cov.sum())))
+    return max(8, round(w * k)), max(8, round(h * k))
+
+
+def model_edges(gb, crease=40.0, step=0.25, dl=0.12):
+    """The silhouette and the inner edges worth a cut: role and clear tone changes, real creases
+    and steps between parallel faces."""
+    cov, n, role, plane = gb.cov, gb.normal, gb.role, gb.plane
+    lum = (gb.rgb_table @ np.array([0.299, 0.587, 0.114]))[np.maximum(gb.mat, 0)]
+    sil, inner = np.zeros_like(cov), np.zeros_like(cov)
+    cc = math.cos(math.radians(crease))
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = render3d._pair(gb.H, gb.W, dy, dx)
+        ca, cb = cov[a], cov[b]
+        sil[a] |= ca & ~cb
+        sil[b] |= cb & ~ca
+        dot = (n[a] * n[b]).sum(-1)
+        e = ca & cb & ((role[a] != role[b]) | (np.abs(lum[a] - lum[b]) > dl) | (dot < cc)
+                       | ((dot > 0.99999) & (np.abs(plane[a] - plane[b]) > step)))
+        inner[a] |= e
+    return sil, inner
+
+
+def small_regions(mask, ss, limit):
+    """[mask] less its 4-connected regions over [limit] px (labelled at 1x, [ss] times coarser)."""
+    h, w = mask.shape[0] // ss, mask.shape[1] // ss
+    m = mask.reshape(h, ss, w, ss).any((1, 3))
+    big = h * w
+    lab = np.where(m, np.arange(big).reshape(h, w), big)
+    while True:
+        n = lab.copy()
+        n[1:] = np.minimum(n[1:], lab[:-1])
+        n[:-1] = np.minimum(n[:-1], lab[1:])
+        n[:, 1:] = np.minimum(n[:, 1:], lab[:, :-1])
+        n[:, :-1] = np.minimum(n[:, :-1], lab[:, 1:])
+        n = np.where(m, n, big)
+        if (n == lab).all():
+            break
+        lab = n
+    ids, counts = np.unique(lab[m], return_counts=True)
+    keep = np.isin(lab, ids[counts * ss * ss <= limit])
+    return mask & keep.repeat(ss, 0).repeat(ss, 1)
+
+
+def model_picture(sid, color, cy, box=PIC_BOX, area=PIC_AREA, gap=1.25, rim=1.8, line_rim=2.6, max_hole=0.1):
+    """[sid]'s model as one solid colour: inner edges cut [gap] px wide (not within [line_rim] px
+    of the outline: bevels would draw a second one), screens and holes (up to [max_hole] of the
+    picture: a bigger one is a body coloured like a hole) cut out inside a [rim] px edge."""
+    w, h = model_size(sid, box, area)
+    gb = render3d.gbuffer(sid, w + 2, h + 2, flat=True, view=model_view(sid), pad=1)
+    ss, cov, grow = gb.ss, gb.cov, render3d.grow
+    sil, inner = model_edges(gb)
+    holes = (gb.role == ROLE["screen"]) | small_regions(gb.role == ROLE["hole"], ss, max_hole * cov.sum())
+    cut = (grow(inner, (ss * gap - 1) / 2) & ~grow(sil, ss * line_rim)) | (holes & ~grow(sil, ss * rim))
+    alpha = (cov & ~cut).astype(np.float64)
+    pic = render3d.down(gb, np.broadcast_to(np.array(color[:3]) / 255.0, cov.shape + (3,)), alpha)
+    return render3d.place(pic, 60, cy)
+
+
+class _ThinPen(_Pen):
+    """Every stroke at [k] of its width (explicit widths too)."""
+
+    def __init__(self, *a, k=1.0):
+        super().__init__(*a)
+        self.k = k
+
+    def _w(self, w):
+        w = self.w if w is None else w
+        return max(1, int(round(max(1.2, w * self.k) * self.ss)))
+
+
+def _glyph_ink(sid, cy, k):
+    im = canvas(120, 130)
+    pen = _ThinPen(ImageDraw.Draw(im), 60, cy, (255, 255, 255, 255), SS, k=k)
+    _android(pen) if sid == "android" else (GLYPHS.get(sid) or GLYPHS["fallback"])(pen)
+    return im.getchannel("A").point(lambda v: 255 if v >= 160 else 0)
+
+
+def _fit(ink, cy, k, mid):
+    """[ink] scaled by [k] about [mid] (supersampled px), which goes to (60, cy)."""
+    a = 1 / k
+    out = ink.transform(ink.size, Image.AFFINE, (a, 0, mid[0] - 60 * SS * a, 0, a, mid[1] - cy * SS * a),
+                        resample=Image.BICUBIC)
+    return out.point(lambda v: 255 if v >= 128 else 0)
+
+
+def _fill(ink):
+    """[ink] with everything inside its outlines filled (found at 1x for speed: pulled 1 px in,
+    the fill's steps stay under the outline)."""
+    inside = silhouette(ink.resize((ink.width // SS, ink.height // SS), Image.BOX))
+    return ImageChops.lighter(ink, inside.filter(ImageFilter.MinFilter(3)).resize(ink.size, Image.NEAREST))
+
+
+@lru_cache(maxsize=None)
+def glyph_shape(sid, cy, box=PIC_BOX, area=PIC_AREA, gap=0.4, rim=2.6):
+    """A line-art glyph as a solid shape (L, supersampled) sized like the model pictures: everything
+    inside its outlines filled, and its lines drawn at [gap] of their width cut where more than
+    [rim] px in. Open glyphs keep their outlines open."""
+    w0 = 1.2 if sid in OPEN_GLYPHS else 0.9
+    m = silhouette(_glyph_ink(sid, cy, w0).resize((120, 130), Image.BOX))
+    x0, y0, x1, y1 = m.getbbox()
+    w, h = x1 - x0, y1 - y0
+    k = min(box[0] / w, box[1] / h, math.sqrt(area / math.sqrt(w * h * (np.asarray(m) > 0).sum())))
+    mid = ((x0 + x1) / 2 * SS, (y0 + y1) / 2 * SS)
+    ink = _fit(_glyph_ink(sid, cy, w0 / k), cy, k, mid)
+    solid = ink if sid in OPEN_GLYPHS else _fill(ink)
+    core = solid
+    for _ in range(int(SS * rim)):
+        core = core.filter(ImageFilter.MinFilter(3))
+    return ImageChops.subtract(solid, ImageChops.multiply(_fit(_glyph_ink(sid, cy, gap / k), cy, k, mid), core))
+
+
+def glyph_picture(sid, color, cy):
+    col = Image.new("RGBA", (120 * SS, 130 * SS), rgba(color))
+    col.putalpha(glyph_shape(sid, cy))
+    return finish(col)
+
+
 class Theme(Style):
     name = "Slate"
     author = "MainUI"
@@ -580,13 +732,10 @@ class Theme(Style):
 
     # ---- system and app icons ---------------------------------------------------------------
     def icon_picture(self, sid, selected, cy):
-        im = canvas(120, 130)
-        pen = _Pen(ImageDraw.Draw(im), 60, cy, rgba(ON_SEL if selected else LAV), SS)
-        if sid == "android":
-            _android(pen)
-        else:
-            (GLYPHS.get(sid) or GLYPHS["fallback"])(pen)
-        return tonal(finish(im), INDIGO, 0.5) if selected else tonal(finish(im), LAV, 0.24)
+        color = INDIGO if selected else LAV_DIM
+        if sid != "search" and models.has(sid):
+            return model_picture(sid, color, cy)
+        return glyph_picture(sid, color, cy)
 
     def badge(self, label, selected):
         im = canvas(120, 130)

@@ -31,6 +31,9 @@ jobs:
       - name: Build
         run: python3 kit/build.py --release dist/release
 
+      - name: System icons
+        run: python3 kit/icon_packs.py dist/icons --zip dist/release/system-icons.zip
+
       - uses: actions/upload-artifact@v4
         with:
           name: themes
@@ -44,7 +47,7 @@ jobs:
           tag=themes
           git tag -f "$tag"
           git push -f origin "refs/tags/$tag"
-          notes="Every theme in this repository, built from ${GITHUB_SHA::10}. MainUI's Theme Store installs them; each zip also works as an OnionOS theme. Licensed under CC BY-NC 4.0 (fonts under the SIL Open Font License)."
+          notes="Every theme in this repository, built from ${GITHUB_SHA::10}. MainUI's Theme Store installs them; each zip also works as an OnionOS theme. system-icons.zip has every system as 3D, flat colour, one-colour and line icons. Licensed under CC BY-NC 4.0 (fonts under the SIL Open Font License)."
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" --notes "$notes" --latest
           else

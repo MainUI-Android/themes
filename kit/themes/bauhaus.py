@@ -4,9 +4,16 @@ import math
 import struct
 import wave
 
+import colorsys
+from functools import lru_cache
+
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from theme_kit import APPS, GLYPHS, SS, Pen, S, Style, canvas, finish, hexc, rgba, system_ids
+import models
+import render3d
+from models.model import ROLES
 
 PAPER = (240, 233, 218)      # the ground
 CARD = (248, 244, 234)       # tiles, cards and panels: a touch lighter than the ground
@@ -219,6 +226,110 @@ def paint(im, color, mask):
     c = Image.new("RGBA", im.size, rgba(color))
     c.putalpha(mask)
     return Image.alpha_composite(im, c)
+
+
+# ---- system pictures from the 3D models: flat poster colours, bold black ink ------------------
+FIVE = [CARD, YELLOW, RED, BLUE, INK]
+# each colour on faces lit from above, on fronts and on faces turned away
+SHADES = np.array([
+    [CARD, (228, 219, 200), (204, 193, 171)],
+    [YELLOW, (226, 166, 10), (200, 142, 8)],
+    [RED, (186, 37, 27), (154, 30, 22)],
+    [BLUE, (20, 60, 136), (15, 47, 110)],
+    [INK, (52, 48, 45), (74, 69, 64)],
+], dtype=np.float64) / 255.0
+LIGHT = (-0.3, 0.55, 0.78)        # in the camera's frame: from above, a little left, mostly front
+HUES = ((5, RED), (45, YELLOW), (220, BLUE), (365, RED))
+LINE_ON_INK = (112, 106, 98)      # inner lines inside black parts
+OUT_W, IN_W = 3.0, 1.3            # outline and inner line widths, output px
+
+
+def primary(role, rgb):
+    """A model colour as one of the poster's five: screens blue, seams, holes and anything dark
+    black, wood and metal yellow, lights red; the rest by hue, or by lightness when nearly grey."""
+    if role == "screen":
+        return BLUE
+    if role in ("hole", "trim") or max(rgb) < 100:
+        return INK
+    if role in ("wood", "metal"):
+        return YELLOW
+    if role == "light":
+        return RED
+    h, l, s = colorsys.rgb_to_hls(*(c / 255.0 for c in rgb))
+    if (max(rgb) - min(rgb)) / max(rgb) < 0.28:
+        if role == "label":
+            return YELLOW
+        return CARD if l > 0.42 else INK
+    return min(HUES, key=lambda hc: abs(h * 360 - hc[0]))[1]
+
+
+@lru_cache(maxsize=None)
+def model_fit(sid, wmax=110, hmax=96, area=6750):
+    """(w, h, view) of [sid]'s flat picture: as big as fits in wmax x hmax but held to about
+    [area] px of picture (between its bounding box and what it covers), so slabs, towers and
+    handhelds weigh alike: slanted keyboards and gappy shapes are not left small, nor full-face
+    handhelds big. A view that leaves only a strip (a console seen edge on) looks down on its
+    top instead."""
+    yaw, pitch = models.meta(sid)["flat"]
+    seen = []
+    for v in ((yaw, pitch), (yaw, 42.0), (yaw, 62.0)):
+        cov = render3d.gbuffer(sid, 80, 80, flat=True, ss=2, view=v).cov
+        ys, xs = np.nonzero(cov)
+        w, h = np.ptp(xs) + 1, np.ptp(ys) + 1
+        seen.append((w / h, v, w, h, int(cov.sum())))
+        if seen[-1][0] < 2.4:
+            break
+    _, view, w, h, c = min(seen) if min(seen)[0] < seen[0][0] * 0.75 else seen[0]
+    k = min(wmax / w, hmax / h, math.sqrt(area / math.sqrt(w * h * c)))
+    return max(8, round(w * k)), max(8, round(h * k)), view
+
+
+def mask_blur(m, r):
+    im = Image.fromarray((m * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))
+    return np.asarray(im) / 255.0
+
+
+def poster(sid, cy, pad=2, busy=0.36):
+    """[sid]'s model in the poster's colours (120x130 layer centred at (60, cy)): flat SHADES by
+    role and by which way a face turns, a bold black outline and black inner lines (light lines
+    inside black parts), fainter where they crowd (keys, vents) so they make a tone, not a blot."""
+    w, h, view = model_fit(sid)
+    gb = render3d.gbuffer(sid, w + 2 * pad, h + 2 * pad, flat=True, view=view, pad=pad)
+    ss, cov = gb.ss, gb.cov
+    pick = [primary(ROLES[gb.role_table[i]], tuple(int(round(c * 255)) for c in gb.rgb_table[i]))
+            for i in range(len(gb.rgb_table))]
+    idx = np.array([FIVE.index(p) for p in pick])[np.maximum(gb.mat, 0)]
+    metal = gb.role == render3d.ROLE_ID["metal"]
+    if (metal & cov).sum() > 0.3 * cov.sum():  # a metal body (not a part): plain
+        idx = np.where(metal & (idx == FIVE.index(YELLOW)), FIVE.index(CARD), idx)
+    screen = gb.role == render3d.ROLE_ID["screen"]
+    shell = np.isin(gb.role, [render3d.ROLE_ID["shell"], render3d.ROLE_ID["shell2"]])
+    body = idx[shell & render3d.grow(screen, ss * 8)]
+    if len(body) and np.bincount(body, minlength=5).argmax() == FIVE.index(BLUE):
+        idx = np.where(screen, FIVE.index(YELLOW), idx)  # lit, in a blue body
+    lk = LIGHT[0] * gb.right + LIGHT[1] * gb.up + LIGHT[2] * gb.d
+    k = gb.normal @ (lk / np.linalg.norm(lk))
+    tone = np.where(k > 0.6, 0, np.where(k > 0.0, 1, 2))
+    col = SHADES[idx, tone]
+    # pinholes between triangles take a neighbour's colour
+    solid = mask_blur(cov, 1.0) > 0.5
+    gap = solid & ~cov
+    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)) * 2:
+        src = np.roll(cov, (dy, dx), (0, 1))
+        take = gap & src
+        col[take] = np.roll(col, (dy, dx), (0, 1))[take]
+        cov = cov | take
+        gap &= ~take
+    sil, inner = render3d.edges(gb)
+    outline = render3d.grow(~solid, ss * OUT_W) & solid
+    lines = render3d.grow(inner, ss * IN_W / 2) & solid
+    a = lines * np.clip((busy / np.maximum(mask_blur(lines, ss * 1.5), 1e-3)) ** 2, 0.3, 1.0)
+    dark = idx == FIVE.index(INK)
+    soft = dark & ~render3d.grow(~dark & solid, ss * IN_W)
+    ink = np.where(soft[..., None], np.array(LINE_ON_INK) / 255.0, np.array(INK) / 255.0)
+    col = col * (1 - a[..., None]) + ink * a[..., None]
+    col = np.where(outline[..., None], np.array(INK) / 255.0, col)
+    return render3d.place(render3d.down(gb, col, solid.astype(np.float64)), 60, cy)
 
 
 class Theme(Style):
@@ -490,19 +601,12 @@ class Theme(Style):
             self._boxes[sid] = (x0 / SS - 80, y0 / SS - 80, x1 / SS - 80, y1 / SS - 80)
         return self._boxes[sid]
 
-    def icon_picture(self, sid, selected, cy):
-        w, h = 120, 130
-        draw = GLYPHS.get(sid) or GLYPHS["fallback"]
-        bx0, by0, bx1, by1 = self.icon_box(sid)
-        sc = min(1.2, 98 / (bx1 - bx0), 90 / (by1 - by0))
-        cx = 60 - (bx0 + bx1) / 2 * sc
-        cy = cy - (by0 + by1) / 2 * sc
-        x0, y0, x1, y1 = cx + bx0 * sc, cy + by0 * sc, cx + bx1 * sc, cy + by1 * sc
-
+    def backdrop(self, sid, x0, y0, x1, y1):
+        """The primary shape behind [sid]'s picture, which spans (x0, y0, x1, y1): SS canvas."""
         i = self.icon_index(sid)
         kind = i % 4
         col = RED if (i + i // 4) % 2 == 0 else YELLOW
-        out = canvas(w, h)
+        out = canvas(120, 130)
         d = ImageDraw.Draw(out)
         bw, bh = x1 - x0, y1 - y0
         r = max(18, min(30, 0.36 * max(bw, bh)))
@@ -516,6 +620,19 @@ class Theme(Style):
             base = min(124, y1 + 4)
             hw = min(54, bw / 2 + 4)
             tri(d, [(60, max(4, base - hw * 1.7)), (60 + hw, base), (60 - hw, base)], col)
+        return out
+
+    def icon_picture(self, sid, selected, cy):
+        w, h = 120, 130
+        if models.has(sid):
+            pic = poster(sid, cy)
+            return Image.alpha_composite(finish(self.backdrop(sid, *pic.getchannel("A").getbbox())), pic)
+        draw = GLYPHS.get(sid) or GLYPHS["fallback"]
+        bx0, by0, bx1, by1 = self.icon_box(sid)
+        sc = min(1.2, 98 / (bx1 - bx0), 90 / (by1 - by0))
+        cx = 60 - (bx0 + bx1) / 2 * sc
+        cy = cy - (by0 + by1) / 2 * sc
+        out = self.backdrop(sid, cx + bx0 * sc, cy + by0 * sc, cx + bx1 * sc, cy + by1 * sc)
 
         lines, soft = canvas(w, h), Image.new("L", (w * SS, h * SS), 0)
         draw(BauPen(ImageDraw.Draw(lines), ImageDraw.Draw(soft), cx, cy, sc, self.K))

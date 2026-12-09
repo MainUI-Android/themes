@@ -1469,13 +1469,17 @@ def ports(p):
 
 @glyph("android")
 def android(p):
+    # the Android robot (Google, CC BY 3.0)
     d = p.d
-    d.pieslice([*p.p(-34, -30), *p.p(34, 38)], 180, 360, fill=p.c)
-    for ex in (-13, 13):
-        d.ellipse([*p.p(ex - 4.5, -12.5), *p.p(ex + 4.5, -3.5)], fill=(12, 28, 64, 255))
-    p.ln((-20, -26), (-30, -42))
-    p.ln((20, -26), (30, -42))
-    p.rr(-34, 10, 34, 40, 6, fill=True)
+    d.pieslice([*p.p(-23, -39.6), *p.p(23, 6.3)], 180, 360, fill=p.c)
+    for ex in (-10.4, 10.4):
+        d.ellipse([*p.p(ex - 2.7, -29.3), *p.p(ex + 2.7, -23.9)], fill=(12, 28, 64, 255))
+    for sx in (-1, 1):
+        p.ln((sx * 9.5, -32.9), (sx * 14, -41.8), w=2.6)
+        p.rr(min(sx * 24.8, sx * 35.6), -15.8, max(sx * 24.8, sx * 35.6), 16.6, 5.4, fill=True)
+        p.rr(min(sx * 3.2, sx * 14), 9.5, max(sx * 3.2, sx * 14), 41.8, 5.4, fill=True)
+    p.rr(-23, -14, 23, 24.8, 6.3, fill=True)
+    p.rr(-23, -14, 23, 0, 0, fill=True)
 
 
 @glyph("fallback")

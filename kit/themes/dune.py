@@ -1,6 +1,7 @@
 """Dune: a warm light theme, the desert at golden hour. Layered dunes with sunlit and shaded faces
 under a large low sun, wind-ripple dividers, arch-shaped tiles like adobe doorways, a sun-baked
 clay disc of its own colour for every menu glyph, and deep indigo ink."""
+import functools
 import math
 import random
 import struct
@@ -9,6 +10,8 @@ import wave
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import (APPS, BADGES, GLYPHS, SS, TILES, Pen, S, Style, canvas, circle, finish, g_folder, hexc,
                        line, poly, rgba, rrect)
 
@@ -302,6 +305,193 @@ def dune_layer(w, h, base, bumps, lit, shade, ripples=0, seed=0, crest=0.9):
     ImageDraw.Draw(rim).line([(S(x), S(yy + 0.6)) for x, yy in outline], fill=(255, 255, 255, 255), width=int(S(1.3)))
     rim_m = ImageChops.multiply(finish(rim).getchannel("A"), ImageChops.invert(shadow))
     out = Image.alpha_composite(out, solid((w, h), (255, 240, 214), rim_m.point(lambda v: v * 170 // 255)))
+    return out
+
+
+# ---- system pictures from the 3D models ----------------------------------------------------
+# A low sun from the front left: a golden key light, the violet sky in the shade, a warm
+# bounce off the sand, and a long violet shadow on the ground.
+
+SUN = (-0.85, 0.38, 0.42)               # camera frame: x right, y up, z towards the viewer
+SUN_RGB = np.array([1.16, 0.92, 0.48])
+GLOW_RGB = np.array([0.60, 0.46, 0.36])  # the sky around the sun
+VIOLET_RGB = np.array([0.66, 0.60, 1.0])  # the sky opposite it, in every shadow
+SKY_RGB = np.array([0.08, 0.13, 0.14])   # and from above
+SAND_RGB = np.array([0.22, 0.14, 0.10])  # bounced off the sand, from below
+DUSK = np.array([74, 58, 132]) / 255.0  # what black plastic turns to in this light
+GLASS = np.array([0.36, 0.44, 0.58])    # and a dark, uncoloured screen: cool glass, apart from the plastic
+SHADOW_N = (96, 62, 128)                # cast shadows, on the cream cell and on the terracotta one
+SHADOW_F = (92, 30, 52)
+SHADOW_RISE = 42.0                      # the shadow's sun is no lower than this (degrees)
+SHADOW_TOP = 75.0                       # and, raised for a tall thing, no higher than this
+SHADOW_A = 0.4
+PIC_AREA = 5200.0                       # px (1x) a picture covers at most
+SHADOW_FIT = 0.5                        # a shadow reaches at most this many object sizes past it
+
+
+def _arr(mask):
+    return np.asarray(mask, dtype=np.float64) / 255.0
+
+
+@functools.lru_cache(maxsize=None)
+def _scene(sid):
+    """The model in its 3D view, unscaled and y down: its triangles' corners (T, 3, 2), those of
+    its shadow on the floor, and the object's box (x0, y0, x1, y1). The sun is no lower than
+    SHADOW_RISE; for a tall thing whose shadow would reach more than SHADOW_FIT of its size
+    past it, it is raised (to SHADOW_TOP at most) until the shadow ends there: shorter, still crisp."""
+    meta = models.meta(sid)
+    m = models.load(sid)
+    P = np.array(m.verts, dtype=np.float64)[np.array([t[:3] for t in m.tris], dtype=np.int64)]
+    flat = P.reshape(-1, 3)
+    lo, hi = flat.min(0), flat.max(0)
+    P = P - (lo + hi) / 2                                       # as render3d.gbuffer places it
+    radius = float(np.linalg.norm(P.reshape(-1, 3), axis=1).max()) or 1.0
+    d, right, up = render3d.camera(*meta["view"])
+    dist = radius / math.sin(math.radians(meta["fov"]) / 2)
+
+    def proj(Q):
+        zc = dist - Q @ d
+        return np.stack([(Q @ right) / zc, -(Q @ up) / zc], -1)
+    sun = SUN[0] * right + SUN[1] * up + SUN[2] * d
+    sun = sun / np.linalg.norm(sun)
+    flat_sun = np.array([sun[0], 0.0, sun[2]])
+    flat_sun = flat_sun / np.linalg.norm(flat_sun)
+    floor = (lo[1] - hi[1]) / 2
+
+    def cast(rise):
+        s = flat_sun * math.cos(rise) + np.array([0.0, math.sin(rise), 0.0])
+        return proj(P - s[None, None, :] * ((P[..., 1:2] - floor) / s[1]))
+    obj = proj(P)
+    o = obj.reshape(-1, 2)
+    box = (o[:, 0].min(), o[:, 1].min(), o[:, 0].max(), o[:, 1].max())
+    cap = SHADOW_FIT * max(box[2] - box[0], box[3] - box[1])
+
+    def fits(sh):
+        q = sh.reshape(-1, 2)
+        return bool((q.min(0) >= (box[0] - cap, box[1] - cap)).all() and (q.max(0) <= (box[2] + cap, box[3] + cap)).all())
+    lo_r = max(math.asin(min(1.0, sun[1])), math.radians(SHADOW_RISE))
+    shadow = cast(lo_r)
+    if not fits(shadow):
+        hi_r = max(lo_r, math.radians(SHADOW_TOP))
+        for _ in range(24):
+            mid = (lo_r + hi_r) / 2
+            lo_r, hi_r = (lo_r, mid) if fits(cast(mid)) else (mid, hi_r)
+        shadow = cast(hi_r)
+    return obj, shadow, box
+
+
+def _shadow_mask(sid, scale, origin, size):
+    """SS-size L mask of the model's shadow, drawn at [scale] from [origin]. (A shadow still too
+    long with the sun at SHADOW_TOP ends in a straight edge SHADOW_FIT of the object past it.)"""
+    _, shadow, box = _scene(sid)
+    pts = shadow * scale + np.array(origin)
+    m = Image.new("L", size, 0)
+    d = ImageDraw.Draw(m)
+    for tri in pts.tolist():
+        d.polygon([tuple(p) for p in tri], fill=255)
+    cap = SHADOW_FIT * max(box[2] - box[0], box[3] - box[1])
+    (x0, y0), (x1, y1) = (np.array([box[:2], box[2:]]) + ((-cap, -cap), (cap, cap))) * scale + np.array(origin)
+    clip = Image.new("L", size, 0)
+    ImageDraw.Draw(clip).rectangle([x0, y0, x1, y1], fill=255)
+    return ImageChops.multiply(m, clip)
+
+
+def _shade(gb, focused):
+    """(H, W, 3) colours of the model in the desert light, inked, at the buffer's size."""
+    cov = gb.cov
+    n = gb.normal
+    base = render3d.colours(gb)
+    y = base @ np.array([0.299, 0.587, 0.114])
+    lift = np.clip(1 - y / 0.45, 0, 1) ** 1.2 * 0.75
+    chroma = base.max(-1) - base.min(-1)
+    glass = ((gb.role == render3d.ROLE_ID["screen"]) * np.clip((0.32 - y) / 0.06, 0, 1)
+             * np.clip((0.2 - chroma) / 0.06, 0, 1))[..., None]
+    base = base + (DUSK - base) * lift[..., None] * (1 - glass)
+    base = base + (GLASS - base) * 0.6 * glass
+    sun = SUN[0] * gb.right + SUN[1] * gb.up + SUN[2] * gb.d
+    sun = sun / np.linalg.norm(sun)
+    facing = n @ sun
+    w = (0.5 + 0.5 * facing)[..., None]
+    ny = n[..., 1:2]
+    light = VIOLET_RGB + (GLOW_RGB - VIOLET_RGB) * w + SKY_RGB * np.clip(ny, 0, 1) + SAND_RGB * np.clip(-ny, 0, 1)
+    light = light + SUN_RGB * (np.clip(facing, 0, 1) * (1.1 if focused else 1.0))[..., None]
+    col = base * light
+    half = sun + gb.d
+    half = half / np.linalg.norm(half)
+    s = np.clip(n @ half, 0, 1)
+    shiny = np.isin(gb.role, [render3d.ROLE_ID["screen"], render3d.ROLE_ID["metal"]])
+    col = col + (np.where(shiny, 0.45 * s ** 30, 0.06 * s ** 12))[..., None] * SUN_RGB
+    top = col.max(-1, keepdims=True)    # a shoulder that keeps the hue: whites turn gold, not lemon
+    col = col * np.where(top > 0.8, (0.8 + 0.2 * (1 - np.exp((0.8 - top) / 0.2))) / np.maximum(top, 1e-6), 1.0)
+    sil, inner = render3d.edges(gb)
+    col = np.where((render3d.grow(inner, SS * 0.32) & cov)[..., None], col * 0.8, col)
+    # indigo ink round the outline, inside it a sunlit rim where the sun reaches, as on the dunes' crests
+    ink = render3d.grow(sil, SS * 1.1) & cov
+    sx, sy = SUN[0], -SUN[1]
+    r = SS * 2.2 / math.hypot(sx, sy)
+    dx, dy = int(round(sx * r)), int(round(sy * r))
+    toward = np.zeros_like(cov)          # covered [r] px towards the sun
+    toward[max(0, -dy):cov.shape[0] - max(0, dy), max(0, -dx):cov.shape[1] - max(0, dx)] = \
+        cov[max(0, dy):cov.shape[0] - max(0, -dy), max(0, dx):cov.shape[1] - max(0, -dx)]
+    crest = (cov & ~toward & ~ink & (facing > 0.0))[..., None]
+    col = np.where(crest, col + (np.array(SUNLIT) / 255.0 - col) * 0.55, col)
+    col = np.where(ink[..., None], np.array(INK) / 255.0 * 0.88 + col * 0.12, col)
+    return col
+
+
+def _down(rgb, a):
+    """Premultiplied box filter from SS size to 1x: rgb (H, W, 3), a (H, W) floats -> RGBA."""
+    H, W = a.shape
+    h, w = H // SS, W // SS
+    am = a.reshape(h, SS, w, SS).mean((1, 3))
+    pre = (rgb * a[..., None]).reshape(h, SS, w, SS, 3).mean((1, 3))
+    col = pre / np.maximum(am, 1e-6)[..., None]
+    return Image.fromarray(np.dstack([np.clip(col, 0, 1) * 255, np.clip(am, 0, 1) * 255]).round().astype(np.uint8),
+                           "RGBA")
+
+
+def model_picture(sid, focused, cy, maxw=106, maxh=86):
+    """System [sid]'s model in the low sun, on its long shadow (120 x 130 layer): fitted into
+    maxw x maxh at (60, cy) with its shadow, and kept to about PIC_AREA. Tall and thin things
+    (a sword, a gun, a stand) would cast shadows far longer than themselves: _scene raises their
+    sun until the shadow ends SHADOW_FIT of the object past it, so the whole crisp shadow fits."""
+    obj, shadow, box = _scene(sid)
+    pts = np.concatenate([obj.reshape(-1, 2), shadow.reshape(-1, 2)])
+    ow, oh = box[2] - box[0], box[3] - box[1]
+    cap = SHADOW_FIT * max(ow, oh)
+    ux0, uy0 = np.maximum(pts.min(0), (box[0] - cap, box[1] - cap))
+    ux1, uy1 = np.minimum(pts.max(0), (box[2] + cap, box[3] + cap))
+    probe = render3d.gbuffer(sid, 64, 64, ss=1)
+    area = float(probe.cov.sum()) / probe.scale ** 2           # px per screen unit squared
+    k = min(maxw / ow, maxh / oh, 116 / (ux1 - ux0), (maxh + 8) / (uy1 - uy0), math.sqrt(PIC_AREA / area))
+    # (a clear pixel all round, so the ink outline is found where the model reaches the buffer's edge)
+    gb = render3d.gbuffer(sid, int(math.ceil(ow * k * SS)) + 2 * SS, int(math.ceil(oh * k * SS)) + 2 * SS, ss=1, pad=SS)
+    k = gb.scale / SS
+    # centre the object, nudged against its shadow and kept inside the layer
+    cx = 60 - 0.18 * ((ux1 - box[2]) - (box[0] - ux0)) * k
+    cx = min(max(cx, 2 + (box[0] - ux0) * k + ow * k / 2), 118 - (ux1 - box[2]) * k - ow * k / 2)
+    ocy = cy + 0.25 * ((box[1] - uy0) - (uy1 - box[3])) * k
+    ocy = min(max(ocy, 2 + oh * k / 2 + (box[1] - uy0) * k), cy + maxh / 2 + 4 - oh * k / 2)
+    W, H = 120 * SS, 130 * SS
+    ox, oy = int(round(S(cx) - gb.W / 2)), int(round(S(ocy) - gb.H / 2))
+    # the buffer's centre is the object box's centre
+    origin = (ox + gb.W / 2 - (box[0] + box[2]) / 2 * gb.scale, oy + gb.H / 2 - (box[1] + box[3]) / 2 * gb.scale)
+    # a low sun casts a crisp shadow, like the dunes' slip faces
+    a = _arr(_shadow_mask(sid, gb.scale, origin, (W, H))) * SHADOW_A
+    rgb = np.broadcast_to(np.array(SHADOW_F if focused else SHADOW_N) / 255.0, (H, W, 3)).copy()
+    col = _shade(gb, focused)
+    cov = gb.cov
+    sub = (slice(oy, oy + gb.H), slice(ox, ox + gb.W))
+    rgb[sub] = np.where(cov[..., None], col, rgb[sub])
+    a[sub] = np.where(cov, 1.0, a[sub])
+    out = _down(rgb, a)
+    if focused:   # the sun behind it, low on the side the light comes from
+        r = min(40.0, max(ow, oh) * k * 0.36 + 9)
+        sun = Image.new("L", (W, H), 0)
+        sx, sy = S(max(r + 1, cx - ow * k * 0.2)), S(max(r + 1, ocy - oh * k * 0.18))
+        ImageDraw.Draw(sun).ellipse([sx - S(r), sy - S(r), sx + S(r), sy + S(r)], fill=255)
+        disc = solid((120, 130), (255, 222, 156), sun.resize((120, 130), Image.BOX).point(lambda v: v * 150 // 255))
+        out = Image.alpha_composite(disc, out)
     return out
 
 
@@ -729,6 +919,8 @@ class Theme(Style):
         return finish(im)
 
     def icon_picture(self, sid, selected, cy):
+        if models.has(sid):
+            return model_picture(sid, selected, cy, maxh=86 if cy < 60 else 100)
         if not selected:
             lines = self._lines(sid, rgba(INK), (52, 150, 152, 120), cy)
             return self._duotone(lines, (234, 186, 128, 150), (3, 3))

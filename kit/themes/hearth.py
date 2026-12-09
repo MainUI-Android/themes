@@ -4,8 +4,11 @@ import math
 import struct
 import wave
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+import models
+import render3d
 from theme_kit import APPS, BADGES, GLYPHS, SS, Pen, S, Style, finish, hexa, hexc, lerp, rgba, system_ids
 
 # ---- palette ------------------------------------------------------------------------------
@@ -419,10 +422,31 @@ def _fit(sid):
     return _FIT[sid]
 
 
-def system_object(sid, cx, cy, base, maxw=108, maxh=88):
+def _ground(cy, maxh, h):
+    """The y a picture [h] px tall stands on, in a box [maxh] tall centred at [cy]: the box's
+    floor line, so pictures share it, but at most SINK px below centred."""
+    return min(cy + maxh / 2 - 3, cy + h / 2 + SINK)
+
+
+def system_object(sid, cx, cy, base, maxw, maxh):
+    """System [sid]'s line drawing as a shaded object, fitted into maxw x maxh around (cx, cy),
+    kept to about PIC_AREA as the models are and standing on _ground(): (SS-size layer, its
+    shadow's alpha)."""
     gx, gy, gw, gh = _fit(sid)
     zoom = min(1.08, maxw / gw, maxh / gh)
-    lines, dark, soft = _render(sid, cx - gx * zoom, cy - gy * zoom, zoom)
+    for i in range(3):
+        y = _ground(cy, maxh, gh * zoom) - (gy + gh / 2) * zoom
+        im, body = _glyph(sid, cx - gx * zoom, y, base, zoom)
+        k = math.sqrt(PIC_AREA / max(1.0, _area(body) / SS ** 2))
+        if k > 0.97 or i == 2:
+            break
+        zoom *= k
+    return im, blur(shift(body, 0, 2.5), 2.4).point(lambda v: int(round(v * 0.55)))
+
+
+def _glyph(sid, x, y, base, zoom):
+    """(SS-size layer, its mask): the drawing with its (0, 0) at (x, y), [zoom] times its size."""
+    lines, dark, soft = _render(sid, x, y, zoom)
     w, h = 120, 130
     inside = _enclosed(lines)
     core = _solid(lines)
@@ -446,7 +470,185 @@ def system_object(sid, cx, cy, base, maxw=108, maxh=88):
         o.flat(ImageChops.lighter(ink, dark), tone(base, -0.66))
     else:
         o.flat(dark, tone(base, -0.66))
-    return o.done((2.5, 2.4, 0.55))
+    return o.im, o.all
+
+
+# ---- system pictures from the 3D models: real colours, warm soft light, a soft contact shadow ----
+
+KEY_RGB = np.array([1.0, 0.95, 0.87])      # warm key light from the upper left
+SKY_RGB = np.array([0.97, 0.96, 0.95])
+FIRE_RGB = np.array([1.0, 0.74, 0.48])     # weak firelight from the lower right
+LIFT_TO = np.array([0.78, 0.765, 0.745])
+RIM, RIM_GRAZE = 0.22, 0.3                 # the warm rim light along the outline
+PIC_AREA = 5000.0                          # px (1x) a picture covers at most
+SINK = 12                                  # px a flat picture may sit below centred, to stand on the floor line
+CONTACT_CM = 1.0                           # what is this close to the floor casts the dark contact shadow
+SHADOW_RGB = (14, 10, 8)
+BAYER4 = (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
+
+
+def _lift(role, rgb):
+    """Dark plastics lifted toward warm grey, so black consoles still read on the charcoal."""
+    c = np.array(rgb, dtype=np.float64) / 255.0
+    y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+    sat = (c.max() - c.min()) / max(c.max(), 1e-6)
+    f = 0.5 * (1 - y) ** 1.5 * (1 - 0.7 * sat) * (0.55 if role == "hole" else 1.0)
+    return tuple((c * (1 - f) + LIFT_TO * f) * 255)
+
+
+def _np(mask):
+    return np.asarray(mask, dtype=np.float64) / 255.0
+
+
+def _gbuf(sid, w, h, view):
+    """The model's buffer at the supersampled size, fitted into w x h (1x px). Not cached:
+    buffers this size for every system would pile up over a build."""
+    return render3d.gbuffer.__wrapped__(sid, int(round(w * SS)), int(round(h * SS)), ss=1, view=view)
+
+
+def _clip_below(tri, y):
+    """Triangle [tri] (3 x 3) clipped to the part at or below height [y]: 4 x 3 (a triangle's
+    last point repeated)."""
+    out = []
+    for i in range(3):
+        a, b = tri[i], tri[(i + 1) % 3]
+        if a[1] <= y:
+            out.append(a)
+        if (a[1] <= y) != (b[1] <= y):
+            out.append(a + (b - a) * (y - a[1]) / (b[1] - a[1]))
+    return np.array((out + out[-1:] * 4)[:4])
+
+
+def _floor(sid, gb, slant=(0.0, 0.0), below=None):
+    """SS-size L mask of the model's footprint (pressed flat along the vertical, leaning by
+    [slant] (x, z) per unit of height), in the buffer's projection; with [below] (cm), only of
+    what is that close to the floor."""
+    yaw, pitch = gb.view
+    m = models.load(sid)
+    P = np.array(m.verts, dtype=np.float64)[np.array([t[:3] for t in m.tris], dtype=np.int64)]
+    lo, hi = P.reshape(-1, 3).min(0), P.reshape(-1, 3).max(0)
+    P = P - (lo + hi) / 2
+    radius = float(np.linalg.norm(P.reshape(-1, 3), axis=1).max()) or 1.0
+    d, right, up = render3d.camera(yaw, pitch)
+    dist = radius / math.sin(math.radians(models.meta(sid)["fov"]) / 2)
+
+    def proj(Q):
+        zc = dist - Q @ d
+        return (Q @ right) / zc, (Q @ up) / zc
+    sx, sy = proj(P)
+    x0, x1, y0, y1 = sx.min(), sx.max(), sy.min(), sy.max()
+    floor = (lo[1] - hi[1]) / 2
+    F = P.copy() if below is None else np.array([_clip_below(t, floor + below) for t in P if t[:, 1].min() < floor + below])
+    F[..., 0] += slant[0] * (F[..., 1] - floor)
+    F[..., 2] += slant[1] * (F[..., 1] - floor)
+    F[..., 1] = floor
+    fx, fy = proj(F)
+    px = (fx - (x0 + x1) / 2) * gb.scale + gb.W / 2
+    py = gb.H / 2 - (fy - (y0 + y1) / 2) * gb.scale
+    out = Image.new("L", (gb.W, gb.H), 0)
+    dr = ImageDraw.Draw(out)
+    for t in range(len(px)):
+        dr.polygon(list(zip(px[t], py[t])), fill=255)
+    return out
+
+
+def _shade(gb):
+    """(rgb, alpha) arrays at buffer size: soft warm light, a sheen, the theme's soft top
+    highlight and darker foot."""
+    cov = gb.cov
+    n = gb.normal
+    base = render3d.colours(gb, _lift)
+    lk, lf = render3d.light_dirs(gb, key=(-0.55, 0.8, 0.62), fill=(0.85, -0.25, 0.45))
+    key = np.clip((n @ lk + 0.5) / 1.5, 0, 1) ** 1.3            # wrapped: a soft terminator
+    fire = np.clip(n @ lf, 0, 1)
+    sky = 0.62 + 0.38 * (0.5 + 0.5 * n[..., 1])
+    light = (0.55 * sky)[..., None] * SKY_RGB + (0.55 * key)[..., None] * KEY_RGB + (0.18 * fire)[..., None] * FIRE_RGB
+    col = base * light
+    hv = lk + gb.d
+    hv = hv / np.linalg.norm(hv)
+    s = np.clip(n @ hv, 0, 1)
+    shiny = np.isin(gb.role, [render3d.ROLE_ID["screen"], render3d.ROLE_ID["metal"]])
+    col = col + (np.where(shiny, 0.32 * s ** 28, 0.07 * s ** 10))[..., None] * KEY_RGB
+    # light falls off down the object, as on the theme's other objects
+    rows = np.flatnonzero(cov.any(1))
+    t = (np.arange(gb.H) - rows[0]) / max(1, rows[-1] - rows[0])
+    col = col * (1.05 - 0.13 * np.clip(t, 0, 1))[:, None, None]
+    sil, inner = render3d.edges(gb)
+    col = np.where((render3d.grow(inner, SS * 0.3) & cov)[..., None], col * 0.8, col)
+    a = Image.fromarray((cov * 255).astype(np.uint8))
+    top = np.asarray(ImageChops.multiply(blur(ImageChops.subtract(a, shift(a, 0, 1.6)), 0.6), a)) / 255.0
+    foot = np.asarray(ImageChops.multiply(blur(ImageChops.subtract(a, shift(a, 0, -2.4)), 1.4), a)) / 255.0
+    under = np.asarray(ImageChops.multiply(blur(ImageChops.subtract(a, shift(a, 0, -1.2)), 0.5), a)) / 255.0
+    # firelight catching the outline (not where it meets the floor): black cases part from the
+    # charcoal card, and grey ones from the grey focused card, while dark bodies stay dark
+    band = np.asarray(blur(Image.fromarray((render3d.grow(sil, SS * 0.7) * 255).astype(np.uint8)), 0.3)) / 255.0
+    rim = band * cov * (RIM + RIM_GRAZE * (1 - np.abs(n @ gb.d)) ** 2) * (1 - under)
+    col = col + (1 - col) * rim[..., None] * FIRE_RGB
+    col = col + (1 - col) * (0.3 * top)[..., None]
+    col = col * (1 - 0.22 * foot)[..., None]
+    return np.clip(col, 0, 1), cov.astype(np.float64)
+
+
+def _probe(sid, w, h, view):
+    """(area, width) in px of the model fitted into w x h, seen from [view]."""
+    cov = render3d.gbuffer(sid, int(w), int(h), ss=1, view=view).cov
+    cols = np.flatnonzero(cov.any(0))
+    return float(cov.sum()), cols[-1] - cols[0] + 1
+
+
+def _view(sid, w, h):
+    """The model's view; where that fills well short of PIC_AREA in w x h, a steeper one for
+    long low objects or a wider turn for tall narrow ones."""
+    view = models.meta(sid)["view"]
+    area, pw = _probe(sid, w, h, view)
+    if area >= 0.8 * PIC_AREA:
+        return view
+    if pw >= w - 2:   # no steeper than 52 degrees: the front (a Master System's stripe) still shows
+        top = max(view[1], 52)
+        alts = [(view[0], min(top, view[1] + 12)), (view[0], min(top, view[1] + 20))]
+    elif pw < 0.45 * w:
+        alts = [(view[0] + math.copysign(15, view[0]), view[1])]
+    else:
+        return view
+    for alt in alts:
+        fill = _probe(sid, w, h, alt)[0]
+        if fill >= 0.85 * PIC_AREA:
+            break
+    return alt if fill > area else view
+
+
+def model_object(sid, cx, cy, maxw, maxh, taller=2):
+    """System [sid]'s model fitted into maxw x maxh around (cx, cy) (tall objects [taller] px
+    more, upwards), kept to about PIC_AREA and standing on _ground(): (SS-size layer, its
+    shadow's alpha)."""
+    view = _view(sid, maxw, maxh + taller)
+    k = min(1.0, math.sqrt(PIC_AREA / max(1.0, _probe(sid, maxw, maxh + taller, view)[0])))
+    gb = _gbuf(sid, maxw * k, (maxh + taller) * k, view)
+    rows = np.flatnonzero(gb.cov.any(1))
+    rgb, alpha = _shade(gb)
+    pic = Image.fromarray(np.dstack([rgb * 255, alpha * 255]).round().astype(np.uint8), "RGBA")
+    floor = _ground(cy, maxh, (rows[-1] - rows[0] + 1) / SS)
+    ox, oy = int(round(S(cx) - gb.W / 2)), int(round(S(floor) - rows[-1] - 1))
+    w, h = 120, 130
+    out = clear(w, h)
+    out.alpha_composite(pic, (ox, oy))
+    near, far = blank(w, h), blank(w, h)
+    near.paste(_floor(sid, gb, below=CONTACT_CM), (ox, oy))
+    far.paste(_floor(sid, gb, (0.12, -0.08)), (ox, oy))
+    a = 1 - (1 - _np(blur(shift(far, 0.6, 1.2), 3.2)) * 0.32) * (1 - _np(blur(shift(near, 0, 0.6), 1.1)) * 0.55)
+    return out, Image.fromarray((a * 255).round().astype(np.uint8))
+
+
+def _shadow(a):
+    """A 1x shadow layer from its alpha, the faint end ordered-dithered to 0 or 48: the palette
+    PNG's octree folds dark pixels under alpha 32 into transparent, a hard ring otherwise.
+    The faintest tail is dropped rather than left as scattered dots."""
+    v = np.asarray(a, dtype=np.float64)
+    h, w = v.shape
+    t = (np.array(BAYER4).reshape(4, 4)[np.arange(h)[:, None] & 3, np.arange(w)[None, :] & 3] + 0.5) / 16
+    out = Image.new("RGBA", (w, h), rgba(SHADOW_RGB))
+    out.putalpha(Image.fromarray(np.where(v < 48, 48 * (v > 48 * np.maximum(t, 0.125)), v).astype(np.uint8)))
+    return out
 
 
 class Theme(Style):
@@ -470,18 +672,17 @@ class Theme(Style):
     font_license = "OFL-BeVietnamPro.txt"
     title_size, hint_size, list_size, grid1x4, grid3x4, battery_size = 24, 20, 22, 22, 15, 16
 
-    icon_quant = 96
+    icon_quant = 160
 
     # ---- big pictures ---------------------------------------------------------------------
     def background(self, w=640, h=480):
-        bayer = (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
         im = Image.new("RGB", (w, h))
         px = im.load()
         for y in range(h):
             for x in range(w):
                 # light falls from the top centre
                 t = min(1.0, math.hypot((x - w / 2) / w * 1.1, y / h * 0.95))
-                dith = (bayer[(y & 3) * 4 + (x & 3)] + 0.5) / 16
+                dith = (BAYER4[(y & 3) * 4 + (x & 3)] + 0.5) / 16
                 px[x, y] = tuple(int(BG_TOP[i] + (BG_BOT[i] - BG_TOP[i]) * t + dith) for i in range(3))
         return im.convert("RGBA")
 
@@ -675,7 +876,14 @@ class Theme(Style):
         return BODY[Theme._order.get(sid, len(sid)) % len(BODY)]
 
     def icon_picture(self, sid, selected, cy):
-        return system_object(sid, 60, cy, self.body_color(sid), 108, 86 if cy < 60 else 104)
+        """The picture standing on a floor line over its shadow, a 1x layer: the shadow is
+        dithered at 1x, for the palette PNG."""
+        maxh = 86 if cy < 60 else 96
+        if models.has(sid):
+            pic, shadow = model_object(sid, 60, cy, 108, maxh)
+        else:
+            pic, shadow = system_object(sid, 60, cy, self.body_color(sid), 108, maxh)
+        return Image.alpha_composite(_shadow(finish(shadow)), finish(pic))
 
     def badge(self, label, selected):
         w, h = 120, 130
@@ -693,8 +901,8 @@ class Theme(Style):
         label = None if sid in NO_BADGE else BADGES.get(sid, sid[:7].upper())
         out = self.icon_picture(sid, selected, 54 if label else 64)
         if label:
-            out = Image.alpha_composite(out, self.badge(label, selected))
-        return finish(out)
+            out = Image.alpha_composite(out, finish(self.badge(label, selected)))
+        return out
 
     def app_icon(self, key):
         n = 96
